@@ -1,0 +1,1471 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>cac — Coding Agent Console</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.min.css" />
+  <style>
+    :root {
+      --bg: #0d1117;
+      --bg-panel: #161b22;
+      --bg-hover: #1f2631;
+      --bg-active: #1c2d42;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #58a6ff;
+      --working: #3fb950;
+      --waiting: #d29922;
+      --idle: #7d8590;
+      --exited: #f85149;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; height: 100%; overflow: hidden;
+      background: var(--bg); color: var(--text); font-family: var(--sans);
+      font-size: 13px;
+    }
+    button, input, select, textarea {
+      font-family: inherit; font-size: 12px; color: var(--text);
+      background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+      padding: 5px 9px; outline: none;
+    }
+    button { cursor: pointer; background: var(--bg-panel); transition: background .12s, border-color .12s; }
+    button:hover { background: var(--bg-hover); border-color: #484f58; }
+    button.primary { background: #1f6feb; border-color: #388bfd; color: #fff; font-weight: 600; }
+    button.primary:hover { background: #388bfd; }
+    button.danger { color: #ff7b72; }
+    button.danger:hover { background: #3d1c1e; border-color: var(--exited); }
+    button.active-tab { background: var(--bg-active); border-color: var(--accent); color: var(--accent); }
+
+    .app { display: flex; flex-direction: column; height: 100vh; }
+    header {
+      height: 44px; flex: 0 0 44px; padding: 0 12px;
+      display: flex; align-items: center; gap: 8px;
+      background: var(--bg-panel); border-bottom: 1px solid var(--border);
+    }
+    .brand { font-family: var(--mono); font-weight: 700; font-size: 15px; color: var(--accent); letter-spacing: .5px; }
+    .pill-group { display: flex; gap: 6px; align-items: center; }
+    .stat-pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 2px 8px; border-radius: 999px; font-size: 11px;
+      background: var(--bg); border: 1px solid var(--border); color: var(--muted);
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+    .dot.working { background: var(--working); box-shadow: 0 0 6px var(--working); }
+    .dot.waiting { background: var(--waiting); box-shadow: 0 0 6px var(--waiting); animation: pulse 1.4s infinite; }
+    .dot.idle    { background: var(--idle); }
+    .dot.exited  { background: var(--exited); }
+    .unread-dot  { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); display: inline-block; flex-shrink: 0; }
+    @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+    .spacer { flex: 1; }
+    .conn-badge { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+    .conn-badge.live { color: var(--working); }
+    .conn-badge.err  { color: var(--exited); }
+
+    .workspace { display: flex; flex: 1; min-height: 0; }
+    aside {
+      width: 280px; min-width: 170px; max-width: 560px; flex: 0 0 auto; display: flex; flex-direction: column;
+      background: var(--bg-panel); border-right: 1px solid var(--border);
+      min-height: 0;
+    }
+    aside.collapsed { display: none; }
+    .resizer {
+      width: 5px; flex: 0 0 5px; cursor: col-resize; background: transparent;
+      margin-left: -2px; margin-right: -3px; z-index: 15; transition: background .12s;
+    }
+    .resizer:hover, .resizer.dragging { background: var(--accent); }
+    .resizer.hidden { display: none; }
+
+    .sidebar-top { padding: 8px; border-bottom: 1px solid var(--border); display: flex; gap: 6px; }
+    .sidebar-top input { flex: 1; min-width: 0; }
+    .session-list { flex: 1; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 4px; }
+    .session-item {
+      padding: 8px 9px; border-radius: 6px; border: 1px solid transparent;
+      cursor: pointer; display: flex; flex-direction: column; gap: 3px;
+    }
+    .session-item:hover { background: var(--bg-hover); }
+    .session-item.selected { background: var(--bg-active); border-color: #2f5c8f; }
+    .session-item.secondary { background: #172230; border-color: #293e58; }
+    .session-item.waiting { border-left: 3px solid var(--waiting); }
+    .s-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .s-name { font-family: var(--mono); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
+    .s-tag {
+      font-family: var(--mono); font-size: 10px; padding: 1px 5px; border-radius: 4px;
+      background: #21262d; color: #a5d6ff; border: 1px solid var(--border); flex-shrink: 0;
+    }
+    .s-tag.remote { color: #d2a8ff; }
+    .s-meta { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: flex; gap: 6px; align-items: center; }
+    .s-tail { font-family: var(--mono); font-size: 10.5px; color: #7d8590; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; height: 15px; line-height: 15px; }
+    .s-tail.note { color: #d2a8ff; font-family: var(--sans); font-style: italic; }
+    .pin-btn {
+      background: transparent; border: none; padding: 0 2px; margin: 0; font-size: 13px; line-height: 1;
+      color: var(--muted); opacity: .28; flex-shrink: 0;
+    }
+    .session-item:hover .pin-btn { opacity: .85; }
+    .pin-btn.pinned { color: #e3b341; opacity: 1; }
+    .pin-btn:hover { background: transparent; color: #e3b341; opacity: 1; }
+    .pin-sep { height: 1px; background: var(--border); margin: 4px 6px; }
+    .host-errors { padding: 6px 8px; border-top: 1px solid var(--border); font-size: 11px; color: #ff7b72; background: #261416; }
+
+    main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+    .term-bar {
+      padding: 6px 10px; background: var(--bg-panel); border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    }
+    .term-title { font-family: var(--mono); font-weight: 700; font-size: 13px; }
+    .term-sub { font-family: var(--mono); font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 340px; }
+    .term-note {
+      font-size: 11px; color: #d2a8ff; background: #231b30; border: 1px solid #3c2e54;
+      padding: 1px 7px; border-radius: 999px; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer;
+    }
+
+    .panes-container { flex: 1; min-height: 0; display: flex; position: relative; background: #0d1117; }
+    .pane-box {
+      flex: 1; min-width: 0; min-height: 0; position: relative; display: flex; flex-direction: column;
+      border-top: 2px solid transparent;
+    }
+    .panes-container.split-active .pane-box.pane-focused { border-top-color: var(--accent); }
+    .pane-mini-head {
+      display: none; padding: 3px 8px; background: #12171e; border-bottom: 1px solid var(--border);
+      font-family: var(--mono); font-size: 11px; color: var(--muted); align-items: center; gap: 6px;
+    }
+    .panes-container.split-active .pane-mini-head { display: flex; }
+    .pane-term { flex: 1; min-height: 0; padding: 4px; position: relative; }
+    .pane-term > div { width: 100%; height: 100%; }
+    .split-divider {
+      display: none; width: 5px; flex: 0 0 5px; cursor: col-resize;
+      background: var(--border); transition: background .12s;
+    }
+    .panes-container.split-active .split-divider { display: block; }
+    .split-divider:hover, .split-divider.dragging { background: var(--accent); }
+
+    .empty-state {
+      position: absolute; inset: 0; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; gap: 12px; color: var(--muted); text-align: center; padding: 24px;
+      z-index: 5; background: var(--bg);
+    }
+    .empty-state code { background: var(--bg-panel); padding: 2px 6px; border-radius: 4px; color: var(--text); font-family: var(--mono); }
+    .fallback-pre {
+      margin: 0; height: 100%; overflow: auto; font-family: var(--mono); font-size: 12px;
+      white-space: pre-wrap; padding: 10px; color: var(--text);
+    }
+
+    .prompt-bar {
+      display: flex; gap: 6px; padding: 6px 10px; background: var(--bg-panel);
+      border-top: 1px solid var(--border); align-items: flex-end;
+    }
+    .prompt-bar textarea {
+      flex: 1; font-family: var(--mono); resize: none; line-height: 1.4;
+      min-height: 30px; max-height: 130px; overflow-y: auto;
+    }
+
+    /* Fleet Grid View */
+    .grid-view {
+      flex: 1; overflow-y: auto; padding: 12px;
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+      gap: 12px; align-content: start;
+    }
+    .card {
+      background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px;
+      display: flex; flex-direction: column; overflow: hidden;
+    }
+    .card.waiting { border-color: var(--waiting); }
+    .card-head {
+      padding: 8px 10px; border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; gap: 6px; cursor: pointer;
+    }
+    .card-head:hover { background: var(--bg-hover); }
+    .card-pre {
+      margin: 0; padding: 8px 10px; background: #0a0d12; color: #c9d1d9;
+      font-family: var(--mono); font-size: 11px; line-height: 1.38;
+      height: 165px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+      cursor: pointer;
+    }
+    .card-foot {
+      padding: 6px 10px; border-top: 1px solid var(--border);
+      display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted);
+    }
+
+    /* Modals & Command Palette */
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(0,0,0,.65);
+      display: none; align-items: center; justify-content: center; z-index: 50; padding: 16px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: 100%; max-width: 440px; background: var(--bg-panel);
+      border: 1px solid var(--border); border-radius: 10px; padding: 16px;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .modal h3 { margin: 0 0 4px; font-size: 15px; }
+    .field { display: flex; flex-direction: column; gap: 4px; }
+    .field label { font-size: 11px; color: var(--muted); }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+
+    .palette-backdrop {
+      position: fixed; inset: 0; background: rgba(0,0,0,.55);
+      display: none; align-items: flex-start; justify-content: center; padding-top: 12vh; z-index: 55;
+    }
+    .palette-backdrop.open { display: flex; }
+    .palette {
+      width: 100%; max-width: 520px; background: var(--bg-panel);
+      border: 1px solid #444c56; border-radius: 10px; overflow: hidden;
+      box-shadow: 0 16px 48px rgba(0,0,0,.55);
+    }
+    .palette input {
+      width: 100%; border: none; border-bottom: 1px solid var(--border); border-radius: 0;
+      padding: 12px 14px; font-size: 14px; background: var(--bg);
+    }
+    .palette-list { max-height: 340px; overflow-y: auto; padding: 6px; }
+    .palette-item {
+      padding: 8px 10px; border-radius: 6px; cursor: pointer;
+      display: flex; align-items: center; gap: 8px;
+    }
+    .palette-item.active, .palette-item:hover { background: var(--bg-active); }
+    .palette-hint { font-size: 11px; color: var(--muted); margin-left: auto; font-family: var(--mono); }
+
+    .toast {
+      position: fixed; bottom: 16px; right: 16px; background: #1f2631; color: var(--text);
+      border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px;
+      font-size: 12px; z-index: 60; display: none;
+    }
+    .toast.show { display: block; }
+
+    @media (max-width: 760px) {
+      aside { position: fixed; top: 44px; bottom: 0; left: 0; z-index: 30; width: 82vw; max-width: 300px; }
+      .resizer { display: none; }
+      .stat-pill.hide-sm, .hide-sm { display: none; }
+      .grid-view { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <button id="btnToggleSidebar" title="Toggle sidebar (Alt+Shift+S)">☰</button>
+    <span class="brand">cac</span>
+    <div class="pill-group" id="statusCounts"></div>
+    <div class="spacer"></div>
+    <button id="btnPalette" class="hide-sm" title="Command palette (Alt+K)">⌘K</button>
+    <button id="btnNotify" title="Toggle desktop notifications when agents finish or need input">🔕</button>
+    <button id="btnViewFocus" class="active-tab">Terminal</button>
+    <button id="btnViewSplit" class="hide-sm" title="Interactive side-by-side 2-pane split">Split</button>
+    <button id="btnViewGrid">Grid</button>
+    <button id="btnNew" class="primary">+ New</button>
+    <a href="/llms.txt" target="_blank" class="hide-sm" style="color:var(--muted);text-decoration:none;font-family:var(--mono);font-size:11px;padding:0 4px;" title="LLM HTTP API documentation">/llms.txt</a>
+    <span id="connBadge" class="conn-badge">connecting…</span>
+  </header>
+
+  <div class="workspace">
+    <aside id="sidebar">
+      <div class="sidebar-top">
+        <input id="filterInput" type="search" placeholder="Filter sessions…" />
+        <select id="sortSelect" title="Sort order (pinned always stay on top)" style="width:auto;padding:4px 6px;">
+          <option value="name">A–Z</option>
+          <option value="recent">Recent</option>
+          <option value="status">Status</option>
+          <option value="created">Newest</option>
+        </select>
+        <button id="btnRefresh" title="Refresh now">↻</button>
+      </div>
+      <div class="session-list" id="sessionList"></div>
+      <div class="host-errors" id="hostErrors" style="display:none;"></div>
+    </aside>
+    <div id="sidebarResizer" class="resizer" title="Drag to resize sidebar (double-click to reset)"></div>
+
+    <main>
+      <!-- Focus & Split Terminal View -->
+      <div id="focusView" style="display:flex;flex-direction:column;flex:1;min-height:0;">
+        <div class="term-bar" id="termBar" style="display:none;">
+          <span class="dot" id="activeDot"></span>
+          <span class="term-title" id="activeTitle"></span>
+          <span class="s-tag" id="activeAgent"></span>
+          <span class="term-note" id="activeNote" style="display:none;" title="Click to edit note"></span>
+          <span class="term-sub" id="activeSub"></span>
+          <div class="spacer"></div>
+          <button id="btnNote" title="Add or edit session note">Note</button>
+          <button id="btnRename" title="Rename session">Rename</button>
+          <button id="btnLog" title="Download full scrollback log">Log</button>
+          <button id="btnCopyAttach" title="Copy tmux/ssh attach command">Copy CLI</button>
+          <button data-keys="C-c" class="quick-key" title="Send Ctrl-C">Ctrl-C</button>
+          <button data-keys="Escape" class="quick-key" title="Send Escape">Esc</button>
+          <button data-keys="y,Enter" class="quick-key" title="Send y + Enter">y↵</button>
+          <button id="btnRestart" title="Restart pane">Restart</button>
+          <button id="btnKill" class="danger" title="Kill session">Kill</button>
+        </div>
+
+        <div class="panes-container" id="panesContainer">
+          <div class="pane-box pane-focused" id="paneBox0">
+            <div class="pane-mini-head">
+              <span>Pane 1</span>
+              <strong id="paneLabel0" style="color:var(--text);">—</strong>
+            </div>
+            <div class="pane-term"><div id="terminal0"></div></div>
+          </div>
+
+          <div class="split-divider" id="splitDivider" title="Drag to resize split (double-click to reset)"></div>
+
+          <div class="pane-box" id="paneBox1" style="display:none;">
+            <div class="pane-mini-head">
+              <span>Pane 2</span>
+              <strong id="paneLabel1" style="color:var(--text);">—</strong>
+              <select id="paneSelect1" style="margin-left:auto;padding:2px 6px;font-size:11px;"></select>
+            </div>
+            <div class="pane-term"><div id="terminal1"></div></div>
+          </div>
+
+          <div id="emptyState" class="empty-state">
+            <div style="font-size:15px;color:var(--text);font-weight:600;">No session selected</div>
+            <div>Click a session on the left, press <strong>Alt+K</strong>, or launch from any terminal:</div>
+            <div><code>cac new</code> &nbsp; <code>cac new claude</code> &nbsp; <code>cac new codex</code> &nbsp; <code>cac new agy</code></div>
+          </div>
+        </div>
+
+        <form class="prompt-bar" id="promptForm" style="display:none;">
+          <textarea id="promptInput" rows="1" placeholder="Quick send prompt (Enter to send, Shift+Enter for newline)…"></textarea>
+          <button type="submit" class="primary">Send ↵</button>
+        </form>
+      </div>
+
+      <!-- Fleet Grid View -->
+      <div id="gridView" class="grid-view" style="display:none;"></div>
+    </main>
+  </div>
+</div>
+
+<!-- Command Palette (Alt+K) -->
+<div class="palette-backdrop" id="paletteModal">
+  <div class="palette">
+    <input id="paletteInput" type="text" placeholder="Jump to session or run command…" autocomplete="off" />
+    <div class="palette-list" id="paletteList"></div>
+  </div>
+</div>
+
+<!-- New Session Modal -->
+<div class="modal-backdrop" id="newModal">
+  <form class="modal" id="newForm">
+    <h3>New Session</h3>
+    <div class="field">
+      <label>Preset (shell recommended for interactive work)</label>
+      <select id="newPreset"></select>
+    </div>
+    <div class="field">
+      <label>Host (local, configured host, or any SSH target)</label>
+      <input id="newHost" list="hostChoices" value="local" placeholder="local" />
+      <datalist id="hostChoices"></datalist>
+    </div>
+    <div class="field">
+      <label>Working directory (optional)</label>
+      <input id="newCwd" placeholder="e.g. /home/spinoza/github/myrepo" />
+    </div>
+    <div class="field">
+      <label>Session name (optional, auto-generated from directory)</label>
+      <input id="newName" placeholder="e.g. myrepo-claude" />
+    </div>
+    <div class="field">
+      <label>Custom command override (optional, overrides preset)</label>
+      <input id="newCmd" placeholder="e.g. claude --resume" />
+    </div>
+    <div class="field">
+      <label>Note (optional)</label>
+      <input id="newNote" placeholder="e.g. investigating auth bug" />
+    </div>
+    <div class="modal-actions">
+      <button type="button" id="btnCancelNew">Cancel</button>
+      <button type="submit" class="primary">Create & Attach</button>
+    </div>
+  </form>
+</div>
+
+<!-- Auth Token Modal -->
+<div class="modal-backdrop" id="authModal">
+  <form class="modal" id="authForm">
+    <h3>Bearer Token Required</h3>
+    <div class="field">
+      <label>Enter server token (--token / CAC_TOKEN)</label>
+      <input id="authInput" type="password" placeholder="token" required />
+    </div>
+    <div class="modal-actions">
+      <button type="submit" class="primary">Connect</button>
+    </div>
+  </form>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@xterm/addon-web-links@0.11.0/lib/addon-web-links.min.js"></script>
+<script>
+(() => {
+  function makePane(idx) {
+    return {
+      idx,
+      el: document.getElementById('terminal' + idx),
+      box: document.getElementById('paneBox' + idx),
+      label: document.getElementById('paneLabel' + idx),
+      sessionId: null,
+      ws: null,
+      term: null,
+      fitAddon: null,
+      resizeObserver: null,
+      fallbackTimer: null,
+    };
+  }
+
+  const state = {
+    sessions: [],
+    hostErrors: [],
+    view: 'focus', // 'focus' | 'split' | 'grid'
+    activePaneIdx: 0,
+    panes: [makePane(0), makePane(1)],
+    sortBy: localStorage.getItem('cac_sort') || 'name',
+    notifyEnabled: localStorage.getItem('cac_notify') === '1',
+    token: localStorage.getItem('cac_token') || '',
+    presets: {},
+    hosts: ['local'],
+    socketName: 'cac',
+    gridTimer: null,
+    sse: null,
+    prevStatus: {},
+    seenActivity: {},
+    initialized: false,
+    paletteItems: [],
+    paletteIdx: 0,
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const activePane = () => state.panes[state.activePaneIdx];
+  const selectedId = () => activePane().sessionId;
+
+  function showToast(msg) {
+    const t = $('toast');
+    t.textContent = msg;
+    t.classList.add('show');
+    clearTimeout(t._timer);
+    t._timer = setTimeout(() => t.classList.remove('show'), 2200);
+  }
+
+  function authHeaders(extra = {}) {
+    const h = { ...extra };
+    if (state.token) h['Authorization'] = 'Bearer ' + state.token;
+    return h;
+  }
+
+  function tokenQuery(prefix = '?') {
+    return state.token ? `${prefix}token=${encodeURIComponent(state.token)}` : '';
+  }
+
+  async function api(path, opts = {}) {
+    const res = await fetch(path, {
+      ...opts,
+      headers: authHeaders(opts.headers || (opts.body ? { 'Content-Type': 'application/json' } : {})),
+    });
+    if (res.status === 401) {
+      $('authModal').classList.add('open');
+      throw new Error('Unauthorized');
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  function formatAge(sec) {
+    if (!sec || sec < 5) return 'now';
+    if (sec < 60) return `${sec}s`;
+    const m = Math.floor(sec / 60);
+    if (m < 60) return `${m}m`;
+    const h = Math.floor(m / 60);
+    return `${h}h${m % 60}m`;
+  }
+
+  function escHTML(s) {
+    return String(s || '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+  }
+
+  function shortPath(p) {
+    if (!p) return '';
+    const parts = p.split('/').filter(Boolean);
+    return parts.length <= 2 ? p : '…/' + parts.slice(-2).join('/');
+  }
+
+  function visibleSessionIds() {
+    const ids = new Set();
+    if (state.panes[0].sessionId) ids.add(state.panes[0].sessionId);
+    if (state.view === 'split' && state.panes[1].sessionId) ids.add(state.panes[1].sessionId);
+    return ids;
+  }
+
+  function markSeen(id) {
+    const s = state.sessions.find((x) => x.id === id);
+    if (s) state.seenActivity[id] = s.last_activity_at || 0;
+  }
+
+  function isUnread(s) {
+    if (visibleSessionIds().has(s.id)) return false;
+    const seen = state.seenActivity[s.id];
+    if (seen === undefined) return false;
+    return (s.last_activity_at || 0) > seen;
+  }
+
+  function updateDocumentTitle() {
+    const waiting = state.sessions.filter((s) => s.status === 'waiting').length;
+    const cur = selectedId();
+    if (waiting > 0) {
+      document.title = `(${waiting} waiting) cac`;
+    } else if (cur) {
+      document.title = `${cur} — cac`;
+    } else {
+      document.title = 'cac — Coding Agent Console';
+    }
+  }
+
+  function updateNotifyButton() {
+    const btn = $('btnNotify');
+    const on = state.notifyEnabled && 'Notification' in window && Notification.permission === 'granted';
+    btn.textContent = on ? '🔔' : '🔕';
+    btn.classList.toggle('active-tab', on);
+  }
+
+  function checkNotifications(nextSessions) {
+    if (!state.initialized) {
+      for (const s of nextSessions) {
+        state.prevStatus[s.id] = s.status;
+        state.seenActivity[s.id] = s.last_activity_at || 0;
+      }
+      state.initialized = true;
+      return;
+    }
+
+    const vis = visibleSessionIds();
+    for (const s of nextSessions) {
+      if (vis.has(s.id)) {
+        state.seenActivity[s.id] = s.last_activity_at || 0;
+      } else if (state.seenActivity[s.id] === undefined) {
+        state.seenActivity[s.id] = s.last_activity_at || 0;
+      }
+
+      const prev = state.prevStatus[s.id];
+      state.prevStatus[s.id] = s.status;
+
+      if (!state.notifyEnabled || !('Notification' in window) || Notification.permission !== 'granted') continue;
+      if (vis.has(s.id) && !document.hidden) continue;
+
+      if (prev === 'working' && s.status === 'waiting') {
+        const n = new Notification(`cac: ${s.id} needs input`, { body: (s.tail || []).slice(-1)[0] || s.cwd });
+        n.onclick = () => { window.focus(); selectSessionInPane(state.activePaneIdx, s.id); };
+      } else if (prev === 'working' && s.status === 'idle') {
+        const n = new Notification(`cac: ${s.id} finished`, { body: (s.tail || []).slice(-1)[0] || s.cwd });
+        n.onclick = () => { window.focus(); selectSessionInPane(state.activePaneIdx, s.id); };
+      }
+    }
+  }
+
+  function sortList(items) {
+    const statusRank = { waiting: 0, working: 1, idle: 2, exited: 3 };
+    return [...items].sort((a, b) => {
+      if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1;
+      if (state.sortBy === 'recent') {
+        const diff = (b.last_activity_at || 0) - (a.last_activity_at || 0);
+        if (diff !== 0) return diff;
+      } else if (state.sortBy === 'status') {
+        const diff = (statusRank[a.status] ?? 9) - (statusRank[b.status] ?? 9);
+        if (diff !== 0) return diff;
+      } else if (state.sortBy === 'created') {
+        const diff = (b.created_at || 0) - (a.created_at || 0);
+        if (diff !== 0) return diff;
+      }
+      if (a.host !== b.host) {
+        if (a.host === 'local') return -1;
+        if (b.host === 'local') return 1;
+        return a.host.localeCompare(b.host);
+      }
+      return a.name.localeCompare(b.name);
+    });
+  }
+
+  function renderHeaderCounts() {
+    const counts = { waiting: 0, working: 0, idle: 0, exited: 0 };
+    for (const s of state.sessions) counts[s.status] = (counts[s.status] || 0) + 1;
+    $('statusCounts').innerHTML = [
+      counts.waiting ? `<span class="stat-pill" id="pillWaiting" style="cursor:pointer;" title="Jump to next waiting session"><span class="dot waiting"></span>${counts.waiting} waiting</span>` : '',
+      `<span class="stat-pill"><span class="dot working"></span>${counts.working} working</span>`,
+      `<span class="stat-pill hide-sm"><span class="dot idle"></span>${counts.idle} idle</span>`,
+      counts.exited ? `<span class="stat-pill hide-sm"><span class="dot exited"></span>${counts.exited} exited</span>` : '',
+    ].join('');
+    const pw = $('pillWaiting');
+    if (pw) {
+      pw.addEventListener('click', () => {
+        const cur = selectedId();
+        const next = state.sessions.find((s) => s.status === 'waiting' && s.id !== cur)
+          || state.sessions.find((s) => s.status === 'waiting');
+        if (next) {
+          if (state.view === 'grid') setView('focus');
+          selectSessionInPane(state.activePaneIdx, next.id);
+        }
+      });
+    }
+    updateDocumentTitle();
+  }
+
+  function renderPane2Selector() {
+    const sel = $('paneSelect1');
+    const cur = state.panes[1].sessionId || '';
+    const html = sortList(state.sessions).map((s) =>
+      `<option value="${escHTML(s.id)}" ${s.id === cur ? 'selected' : ''}>${escHTML(s.id)} (${escHTML(s.agent || s.command)})</option>`
+    ).join('');
+    if (sel.innerHTML !== html) sel.innerHTML = html;
+  }
+
+  function renderSidebar() {
+    const q = $('filterInput').value.trim().toLowerCase();
+    const list = sortList(state.sessions.filter((s) => {
+      if (!q) return true;
+      return `${s.id} ${s.agent} ${s.host} ${s.cwd} ${s.git_branch} ${s.note}`.toLowerCase().includes(q);
+    }));
+
+    const container = $('sessionList');
+    const prevScroll = container.scrollTop;
+    const primaryId = state.panes[0].sessionId;
+    const secondaryId = state.view === 'split' ? state.panes[1].sessionId : null;
+    let nextHTML = '';
+
+    if (list.length === 0) {
+      nextHTML = `<div style="padding:16px 10px;color:var(--muted);text-align:center;">No active sessions</div>`;
+    } else {
+      let seenPinned = false;
+      let addedSep = false;
+      nextHTML = list.map((s) => {
+        let sep = '';
+        if (s.pinned) {
+          seenPinned = true;
+        } else if (seenPinned && !addedSep) {
+          addedSep = true;
+          sep = `<div class="pin-sep"></div>`;
+        }
+        const selCls = s.id === selectedId() ? 'selected' : ((s.id === primaryId || s.id === secondaryId) ? 'secondary' : '');
+        const waitCls = s.status === 'waiting' ? 'waiting' : '';
+        const hostTag = s.host !== 'local' ? `<span class="s-tag remote">@${escHTML(s.host)}</span>` : '';
+        const tail = (s.tail && s.tail.length) ? s.tail[s.tail.length - 1] : '';
+        const branch = s.git_branch ? `⎇ ${escHTML(s.git_branch)}` : '';
+        const pinCls = s.pinned ? 'pinned' : '';
+        const pinIcon = s.pinned ? '★' : '☆';
+        const unreadHTML = isUnread(s) ? `<span class="unread-dot" title="New output since last viewed"></span>` : '';
+        const subLine = s.note
+          ? `<div class="s-tail note">${escHTML(s.note)}</div>`
+          : `<div class="s-tail">${tail ? escHTML(tail) : '&nbsp;'}</div>`;
+        return `${sep}
+          <div class="session-item ${selCls} ${waitCls}" data-id="${escHTML(s.id)}">
+            <div class="s-row">
+              <span class="dot ${escHTML(s.status)}" title="${escHTML(s.status)}"></span>
+              <span class="s-name">${escHTML(s.name)}</span>
+              ${unreadHTML}
+              ${hostTag}
+              <span class="s-tag">${escHTML(s.agent || s.command)}</span>
+              <button class="pin-btn ${pinCls}" data-pin="${escHTML(s.id)}" data-pinned="${s.pinned ? '1' : '0'}" title="${s.pinned ? 'Unpin' : 'Pin to top'}">${pinIcon}</button>
+            </div>
+            <div class="s-meta">
+              <span>${escHTML(shortPath(s.cwd))}</span>
+              ${branch ? `<span>${branch}</span>` : ''}
+              <span style="margin-left:auto;">${formatAge(s.idle_seconds)}</span>
+            </div>
+            ${subLine}
+          </div>
+        `;
+      }).join('');
+    }
+    if (container.innerHTML !== nextHTML) {
+      container.innerHTML = nextHTML;
+      container.scrollTop = prevScroll;
+      container.querySelectorAll('.pin-btn').forEach((btn) => {
+        btn.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          const id = btn.dataset.pin;
+          const nextPinned = btn.dataset.pinned !== '1';
+          try {
+            await api(`/api/sessions/${encodeURIComponent(id)}/pin`, {
+              method: 'POST',
+              body: JSON.stringify({ pinned: nextPinned }),
+            });
+            await refreshSessions();
+          } catch (err) { showToast(err.message); }
+        });
+      });
+      container.querySelectorAll('.session-item').forEach((el) => {
+        el.addEventListener('click', () => {
+          if (state.view === 'grid') setView('focus');
+          selectSessionInPane(state.activePaneIdx, el.dataset.id);
+          if (window.innerWidth <= 760) setSidebarCollapsed(true);
+        });
+      });
+    }
+
+    const he = $('hostErrors');
+    if (state.hostErrors && state.hostErrors.length > 0) {
+      he.style.display = 'block';
+      he.innerHTML = state.hostErrors.map((e) => `⚠ ${escHTML(e.host)}: ${escHTML(e.error)}`).join('<br>');
+    } else {
+      he.style.display = 'none';
+    }
+  }
+
+  function updateActiveBar() {
+    const id = selectedId();
+    const s = state.sessions.find((x) => x.id === id);
+    state.panes[0].label.textContent = state.panes[0].sessionId || '—';
+    state.panes[1].label.textContent = state.panes[1].sessionId || '—';
+    state.panes[0].box.classList.toggle('pane-focused', state.activePaneIdx === 0);
+    state.panes[1].box.classList.toggle('pane-focused', state.activePaneIdx === 1);
+
+    if (!s) {
+      $('termBar').style.display = 'none';
+      $('promptForm').style.display = 'none';
+      $('emptyState').style.display = 'flex';
+      return;
+    }
+    $('emptyState').style.display = 'none';
+    $('termBar').style.display = 'flex';
+    $('promptForm').style.display = 'flex';
+    $('activeDot').className = 'dot ' + s.status;
+    $('activeTitle').textContent = s.id;
+    $('activeAgent').textContent = s.agent || s.command;
+    const noteEl = $('activeNote');
+    if (s.note) {
+      noteEl.textContent = s.note;
+      noteEl.style.display = 'inline-block';
+    } else {
+      noteEl.style.display = 'none';
+    }
+    const subParts = [s.cwd, s.git_branch ? `⎇ ${s.git_branch}` : '', s.status];
+    $('activeSub').textContent = subParts.filter(Boolean).join(' · ');
+    updateDocumentTitle();
+  }
+
+  function disconnectPane(pane) {
+    if (pane.ws) {
+      pane.ws.onclose = null;
+      pane.ws.onerror = null;
+      pane.ws.close();
+      pane.ws = null;
+    }
+    if (pane.fallbackTimer) {
+      clearInterval(pane.fallbackTimer);
+      pane.fallbackTimer = null;
+    }
+  }
+
+  function refitPane(pane) {
+    if (!pane.fitAddon || !pane.term) return;
+    requestAnimationFrame(() => {
+      try { pane.fitAddon.fit(); } catch {}
+      if (pane.ws && pane.ws.readyState === WebSocket.OPEN) {
+        pane.ws.send(JSON.stringify({ type: 'resize', cols: pane.term.cols, rows: pane.term.rows }));
+      }
+    });
+  }
+
+  function refitAllPanes() {
+    refitPane(state.panes[0]);
+    if (state.view === 'split') refitPane(state.panes[1]);
+  }
+
+  function ensurePaneXterm(pane) {
+    if (pane.term || typeof window.Terminal === 'undefined') return !!pane.term;
+    const term = new window.Terminal({
+      cursorBlink: true,
+      fontSize: 13,
+      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+      theme: {
+        background: '#0d1117',
+        foreground: '#e6edf3',
+        cursor: '#58a6ff',
+        selectionBackground: '#264f78',
+      },
+      scrollback: 5000,
+    });
+    const fit = window.FitAddon ? new window.FitAddon.FitAddon() : null;
+    if (fit) term.loadAddon(fit);
+    if (window.WebLinksAddon) term.loadAddon(new window.WebLinksAddon.WebLinksAddon());
+
+    // Shift+Enter inserts newline without submitting (ESC+CR, matching Ghostty)
+    // and let global Alt+K / Alt+Shift+S shortcuts pass through cleanly.
+    term.attachCustomKeyEventHandler((ev) => {
+      if (ev.type === 'keydown' && ev.key === 'Enter' && ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+        if (pane.ws && pane.ws.readyState === WebSocket.OPEN) {
+          pane.ws.send('\x1b\r');
+        }
+        return false;
+      }
+      if (ev.type === 'keydown' && ev.altKey && (ev.key.toLowerCase() === 'k' || (ev.shiftKey && ev.key.toLowerCase() === 's'))) {
+        return false;
+      }
+      return true;
+    });
+
+    pane.el.innerHTML = '';
+    term.open(pane.el);
+    if (fit) fit.fit();
+
+    term.onData((data) => {
+      if (pane.ws && pane.ws.readyState === WebSocket.OPEN) {
+        pane.ws.send(data);
+      }
+    });
+
+    pane.resizeObserver = new ResizeObserver(() => refitPane(pane));
+    pane.resizeObserver.observe(pane.el);
+
+    pane.term = term;
+    pane.fitAddon = fit;
+    return true;
+  }
+
+  function connectPaneFallback(pane, id) {
+    pane.el.innerHTML = `<pre class="fallback-pre">Loading screen…</pre>`;
+    const pre = pane.el.querySelector('pre');
+    const poll = async () => {
+      try {
+        const res = await api(`/api/sessions/${encodeURIComponent(id)}/screen?lines=200`);
+        if (pre) {
+          pre.textContent = res.text || '';
+          pre.scrollTop = pre.scrollHeight;
+        }
+      } catch {}
+    };
+    poll();
+    pane.fallbackTimer = setInterval(poll, 1200);
+  }
+
+  function setFocusedPane(idx) {
+    state.activePaneIdx = idx;
+    updateActiveBar();
+    renderSidebar();
+  }
+
+  function selectSessionInPane(paneIdx, id) {
+    if (!id) return;
+    const pane = state.panes[paneIdx];
+    const changed = pane.sessionId !== id;
+    pane.sessionId = id;
+    markSeen(id);
+    renderSidebar();
+    renderPane2Selector();
+    updateActiveBar();
+    if (!changed && pane.ws && pane.ws.readyState === WebSocket.OPEN) {
+      if (pane.term) pane.term.focus();
+      return;
+    }
+
+    disconnectPane(pane);
+    if (!ensurePaneXterm(pane)) {
+      connectPaneFallback(pane, id);
+      return;
+    }
+
+    pane.term.reset();
+    if (pane.fitAddon) {
+      try { pane.fitAddon.fit(); } catch {}
+    }
+
+    const cols = pane.term.cols || 120;
+    const rows = pane.term.rows || 36;
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsURL = `${proto}//${location.host}/ws/sessions/${encodeURIComponent(id)}?cols=${cols}&rows=${rows}${tokenQuery('&')}`;
+    const ws = new WebSocket(wsURL);
+    ws.binaryType = 'arraybuffer';
+    pane.ws = ws;
+
+    ws.onopen = () => {
+      if (state.activePaneIdx === paneIdx) pane.term.focus();
+      ws.send(JSON.stringify({ type: 'resize', cols: pane.term.cols, rows: pane.term.rows }));
+    };
+    ws.onmessage = (ev) => {
+      if (ev.data instanceof ArrayBuffer) {
+        pane.term.write(new Uint8Array(ev.data));
+      } else {
+        pane.term.write(ev.data);
+      }
+    };
+    ws.onclose = () => {
+      if (pane.sessionId === id) {
+        pane.term.write('\r\n\x1b[90m[detached — click session to reconnect]\x1b[0m\r\n');
+      }
+    };
+  }
+
+  async function renderGrid() {
+    const gv = $('gridView');
+    if (state.sessions.length === 0) {
+      gv.innerHTML = `<div style="grid-column:1/-1;text-align:center;color:var(--muted);padding:40px;">No active sessions. Click <strong>+ New</strong> to start one.</div>`;
+      return;
+    }
+
+    const ordered = sortList(state.sessions);
+    const screens = await Promise.all(ordered.map(async (s) => {
+      try {
+        const res = await api(`/api/sessions/${encodeURIComponent(s.id)}/screen?lines=25`);
+        return [s.id, res.text || ''];
+      } catch {
+        return [s.id, (s.tail || []).join('\n')];
+      }
+    }));
+    const screenMap = Object.fromEntries(screens);
+
+    gv.innerHTML = ordered.map((s) => {
+      const waitCls = s.status === 'waiting' ? 'waiting' : '';
+      const txt = (screenMap[s.id] || '').trimEnd();
+      return `
+        <div class="card ${waitCls}">
+          <div class="card-head" data-open="${escHTML(s.id)}">
+            <span class="dot ${escHTML(s.status)}"></span>
+            <span class="s-name">${s.pinned ? '★ ' : ''}${escHTML(s.id)}</span>
+            <span class="s-tag">${escHTML(s.agent || s.command)}</span>
+            <span style="font-size:11px;color:var(--muted);">${escHTML(s.status)}</span>
+          </div>
+          <pre class="card-pre" data-open="${escHTML(s.id)}">${escHTML(txt || '(empty)')}</pre>
+          <div class="card-foot">
+            <span>${escHTML(shortPath(s.cwd))} ${s.git_branch ? '⎇ ' + escHTML(s.git_branch) : ''}</span>
+            <div class="spacer"></div>
+            <button data-open="${escHTML(s.id)}">Open</button>
+            <button data-cc="${escHTML(s.id)}">Ctrl-C</button>
+            <button data-kill="${escHTML(s.id)}" class="danger">Kill</button>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    gv.querySelectorAll('.card-pre').forEach((pre) => { pre.scrollTop = pre.scrollHeight; });
+    gv.querySelectorAll('[data-open]').forEach((el) => {
+      el.addEventListener('click', () => {
+        setView('focus');
+        selectSessionInPane(0, el.dataset.open);
+      });
+    });
+    gv.querySelectorAll('[data-cc]').forEach((el) => {
+      el.addEventListener('click', async () => {
+        await api(`/api/sessions/${encodeURIComponent(el.dataset.cc)}/send`, {
+          method: 'POST', body: JSON.stringify({ keys: ['C-c'] }),
+        });
+        showToast(`Sent Ctrl-C to ${el.dataset.cc}`);
+      });
+    });
+    gv.querySelectorAll('[data-kill]').forEach((el) => {
+      el.addEventListener('click', async () => {
+        if (!confirm(`Kill session ${el.dataset.kill}?`)) return;
+        await api(`/api/sessions/${encodeURIComponent(el.dataset.kill)}`, { method: 'DELETE' });
+        showToast(`Killed ${el.dataset.kill}`);
+        refreshSessions();
+      });
+    });
+  }
+
+  function setView(v) {
+    state.view = v;
+    $('btnViewFocus').classList.toggle('active-tab', v === 'focus');
+    $('btnViewSplit').classList.toggle('active-tab', v === 'split');
+    $('btnViewGrid').classList.toggle('active-tab', v === 'grid');
+    $('focusView').style.display = (v === 'focus' || v === 'split') ? 'flex' : 'none';
+    $('gridView').style.display = v === 'grid' ? 'grid' : 'none';
+
+    const pc = $('panesContainer');
+    pc.classList.toggle('split-active', v === 'split');
+    $('paneBox1').style.display = v === 'split' ? 'flex' : 'none';
+    if (v !== 'split') {
+      state.activePaneIdx = 0;
+      $('paneBox0').style.flex = '1';
+      disconnectPane(state.panes[1]);
+    } else {
+      renderPane2Selector();
+      if (!state.panes[1].sessionId || !state.sessions.some((s) => s.id === state.panes[1].sessionId)) {
+        const ordered = sortList(state.sessions);
+        const other = ordered.find((s) => s.id !== state.panes[0].sessionId) || ordered[0];
+        if (other) selectSessionInPane(1, other.id);
+      } else {
+        selectSessionInPane(1, state.panes[1].sessionId);
+      }
+    }
+
+    clearInterval(state.gridTimer);
+    if (v === 'grid') {
+      renderGrid();
+      state.gridTimer = setInterval(renderGrid, 2500);
+    } else {
+      setTimeout(refitAllPanes, 60);
+    }
+    updateActiveBar();
+    renderSidebar();
+  }
+
+  function applySnapshot(data) {
+    state.sessions = data.sessions || [];
+    state.hostErrors = data.host_errors || [];
+    checkNotifications(state.sessions);
+    renderHeaderCounts();
+    renderPane2Selector();
+
+    for (const p of state.panes) {
+      if (p.sessionId && !state.sessions.some((s) => s.id === p.sessionId)) {
+        p.sessionId = null;
+        disconnectPane(p);
+      }
+    }
+    if (!state.panes[0].sessionId && state.sessions.length > 0 && state.view !== 'grid') {
+      selectSessionInPane(0, sortList(state.sessions)[0].id);
+    } else {
+      renderSidebar();
+      updateActiveBar();
+    }
+  }
+
+  async function refreshSessions() {
+    try {
+      const data = await api('/api/sessions');
+      applySnapshot(data);
+      if (state.view === 'grid') renderGrid();
+    } catch (err) {
+      if (err.message !== 'Unauthorized') showToast(err.message);
+    }
+  }
+
+  function connectSSE() {
+    if (state.sse) state.sse.close();
+    const badge = $('connBadge');
+    const es = new EventSource('/api/events' + tokenQuery('?'));
+    state.sse = es;
+    es.onopen = () => { badge.textContent = 'live'; badge.className = 'conn-badge live'; };
+    es.addEventListener('sessions', (ev) => {
+      try { applySnapshot(JSON.parse(ev.data)); } catch {}
+    });
+    es.onerror = () => {
+      badge.textContent = 'reconnecting…';
+      badge.className = 'conn-badge err';
+    };
+  }
+
+  async function loadMetadata() {
+    const h = await fetch('/api/health').then((r) => r.json());
+    state.socketName = h.socket || 'cac';
+    if (h.auth_required && !state.token) {
+      $('authModal').classList.add('open');
+      return false;
+    }
+    const p = await api('/api/presets');
+    state.presets = p.presets || {};
+    state.hosts = p.hosts || ['local'];
+
+    const sel = $('newPreset');
+    const names = Object.keys(state.presets).sort((a, b) => (a === 'shell' ? -1 : b === 'shell' ? 1 : a.localeCompare(b)));
+    sel.innerHTML = names.map((k) => {
+      const desc = state.presets[k].description ? ` — ${state.presets[k].description}` : '';
+      return `<option value="${escHTML(k)}">${escHTML(k + desc)}</option>`;
+    }).join('') + `<option value="">(custom command)</option>`;
+
+    $('hostChoices').innerHTML = state.hosts.map((host) => `<option value="${escHTML(host)}">`).join('');
+    return true;
+  }
+
+  // Command Palette (Alt+K)
+  function buildPaletteItems(q) {
+    const term = q.trim().toLowerCase();
+    const items = [];
+    for (const s of sortList(state.sessions)) {
+      const hay = `${s.id} ${s.agent} ${s.cwd} ${s.git_branch} ${s.note}`.toLowerCase();
+      if (!term || hay.includes(term)) {
+        items.push({
+          label: `${s.pinned ? '★ ' : ''}${s.id}`,
+          hint: `${s.agent || s.command} · ${s.status}`,
+          dot: s.status,
+          run: () => {
+            if (state.view === 'grid') setView('focus');
+            selectSessionInPane(state.activePaneIdx, s.id);
+          },
+        });
+      }
+    }
+    const actions = [
+      { label: '+ New session', hint: 'action', run: () => { $('newModal').classList.add('open'); $('newCwd').focus(); } },
+      { label: 'Toggle Split view (2-up)', hint: 'view', run: () => setView(state.view === 'split' ? 'focus' : 'split') },
+      { label: 'Toggle Fleet Grid', hint: 'view', run: () => setView(state.view === 'grid' ? 'focus' : 'grid') },
+      { label: 'Toggle Sidebar', hint: 'Alt+Shift+S', run: () => setSidebarCollapsed(!$('sidebar').classList.contains('collapsed')) },
+      { label: 'Edit note on active session', hint: 'action', run: () => editActiveNote() },
+      { label: 'Rename active session', hint: 'action', run: () => renameActiveSession() },
+      { label: 'Download scrollback log', hint: 'action', run: () => downloadActiveLog() },
+    ];
+    for (const a of actions) {
+      if (!term || a.label.toLowerCase().includes(term)) items.push(a);
+    }
+    return items;
+  }
+
+  function renderPalette() {
+    const list = $('paletteList');
+    state.paletteItems = buildPaletteItems($('paletteInput').value);
+    if (state.paletteIdx >= state.paletteItems.length) state.paletteIdx = 0;
+    list.innerHTML = state.paletteItems.map((it, i) => `
+      <div class="palette-item ${i === state.paletteIdx ? 'active' : ''}" data-idx="${i}">
+        ${it.dot ? `<span class="dot ${escHTML(it.dot)}"></span>` : ''}
+        <span>${escHTML(it.label)}</span>
+        <span class="palette-hint">${escHTML(it.hint || '')}</span>
+      </div>
+    `).join('') || `<div style="padding:12px;color:var(--muted);text-align:center;">No matches</div>`;
+    list.querySelectorAll('.palette-item').forEach((el) => {
+      el.addEventListener('click', () => {
+        const it = state.paletteItems[parseInt(el.dataset.idx, 10)];
+        closePalette();
+        if (it) it.run();
+      });
+    });
+  }
+
+  function openPalette() {
+    $('paletteModal').classList.add('open');
+    $('paletteInput').value = '';
+    state.paletteIdx = 0;
+    renderPalette();
+    $('paletteInput').focus();
+  }
+
+  function closePalette() {
+    $('paletteModal').classList.remove('open');
+  }
+
+  async function editActiveNote() {
+    const s = state.sessions.find((x) => x.id === selectedId());
+    if (!s) return;
+    const next = prompt('Session note (leave empty to clear):', s.note || '');
+    if (next === null) return;
+    try {
+      await api(`/api/sessions/${encodeURIComponent(s.id)}/note`, {
+        method: 'POST',
+        body: JSON.stringify({ note: next.trim() }),
+      });
+      await refreshSessions();
+      showToast(next.trim() ? 'Note updated' : 'Note cleared');
+    } catch (err) { showToast(err.message); }
+  }
+
+  async function renameActiveSession() {
+    const s = state.sessions.find((x) => x.id === selectedId());
+    if (!s) return;
+    const next = prompt('Rename session:', s.name);
+    if (!next || next.trim() === '' || next.trim() === s.name) return;
+    try {
+      const res = await api(`/api/sessions/${encodeURIComponent(s.id)}/rename`, {
+        method: 'POST',
+        body: JSON.stringify({ name: next.trim() }),
+      });
+      if (res.session) activePane().sessionId = res.session.id;
+      await refreshSessions();
+      showToast(`Renamed to ${res.session?.id || next.trim()}`);
+    } catch (err) { showToast(err.message); }
+  }
+
+  async function downloadActiveLog() {
+    const id = selectedId();
+    if (!id) return;
+    try {
+      const res = await api(`/api/sessions/${encodeURIComponent(id)}/screen?lines=5000`);
+      const blob = new Blob([res.text || ''], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+      a.href = url;
+      a.download = `${id}-${stamp}.log`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast(`Downloaded scrollback for ${id}`);
+    } catch (err) { showToast(err.message); }
+  }
+
+  // Sidebar hide/show + draggable resize
+  function setSidebarCollapsed(collapsed) {
+    $('sidebar').classList.toggle('collapsed', collapsed);
+    $('sidebarResizer').classList.toggle('hidden', collapsed);
+    localStorage.setItem('cac_sidebar_collapsed', collapsed ? '1' : '0');
+    refitAllPanes();
+  }
+
+  function setSidebarWidth(px) {
+    const w = Math.max(170, Math.min(560, Math.round(px)));
+    $('sidebar').style.width = w + 'px';
+    localStorage.setItem('cac_sidebar_w', String(w));
+    refitAllPanes();
+  }
+
+  const savedW = parseInt(localStorage.getItem('cac_sidebar_w') || '', 10);
+  if (savedW >= 170 && savedW <= 560) $('sidebar').style.width = savedW + 'px';
+  if (localStorage.getItem('cac_sidebar_collapsed') === '1') setSidebarCollapsed(true);
+
+  const resizer = $('sidebarResizer');
+  resizer.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    resizer.setPointerCapture(e.pointerId);
+    resizer.classList.add('dragging');
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    const onMove = (ev) => setSidebarWidth(ev.clientX);
+    const onUp = () => {
+      resizer.classList.remove('dragging');
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      resizer.removeEventListener('pointermove', onMove);
+      resizer.removeEventListener('pointerup', onUp);
+      resizer.removeEventListener('pointercancel', onUp);
+      refitAllPanes();
+    };
+    resizer.addEventListener('pointermove', onMove);
+    resizer.addEventListener('pointerup', onUp);
+    resizer.addEventListener('pointercancel', onUp);
+  });
+  resizer.addEventListener('dblclick', () => setSidebarWidth(280));
+
+  // Split divider drag
+  const splitDiv = $('splitDivider');
+  splitDiv.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    splitDiv.setPointerCapture(e.pointerId);
+    splitDiv.classList.add('dragging');
+    const rect = $('panesContainer').getBoundingClientRect();
+    const onMove = (ev) => {
+      const pct = Math.max(20, Math.min(80, ((ev.clientX - rect.left) / rect.width) * 100));
+      $('paneBox0').style.flex = `0 0 ${pct}%`;
+      refitAllPanes();
+    };
+    const onUp = () => {
+      splitDiv.classList.remove('dragging');
+      splitDiv.removeEventListener('pointermove', onMove);
+      splitDiv.removeEventListener('pointerup', onUp);
+      splitDiv.removeEventListener('pointercancel', onUp);
+      refitAllPanes();
+    };
+    splitDiv.addEventListener('pointermove', onMove);
+    splitDiv.addEventListener('pointerup', onUp);
+    splitDiv.addEventListener('pointercancel', onUp);
+  });
+  splitDiv.addEventListener('dblclick', () => { $('paneBox0').style.flex = '1'; refitAllPanes(); });
+
+  // Pane click focus
+  $('paneBox0').addEventListener('mousedown', () => setFocusedPane(0));
+  $('paneBox1').addEventListener('mousedown', () => setFocusedPane(1));
+  $('paneSelect1').addEventListener('change', (e) => {
+    setFocusedPane(1);
+    selectSessionInPane(1, e.target.value);
+  });
+
+  // Event bindings
+  $('btnToggleSidebar').addEventListener('click', () => setSidebarCollapsed(!$('sidebar').classList.contains('collapsed')));
+  $('btnPalette').addEventListener('click', openPalette);
+  $('btnViewFocus').addEventListener('click', () => setView('focus'));
+  $('btnViewSplit').addEventListener('click', () => setView(state.view === 'split' ? 'focus' : 'split'));
+  $('btnViewGrid').addEventListener('click', () => setView('grid'));
+  $('btnRefresh').addEventListener('click', refreshSessions);
+  $('sortSelect').value = state.sortBy;
+  $('sortSelect').addEventListener('change', () => {
+    state.sortBy = $('sortSelect').value;
+    localStorage.setItem('cac_sort', state.sortBy);
+    renderSidebar();
+    if (state.view === 'grid') renderGrid();
+  });
+  $('filterInput').addEventListener('input', renderSidebar);
+
+  $('btnNotify').addEventListener('click', async () => {
+    if (!('Notification' in window)) {
+      showToast('Browser notifications unavailable');
+      return;
+    }
+    if (!state.notifyEnabled) {
+      const perm = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
+      if (perm === 'granted') {
+        state.notifyEnabled = true;
+        localStorage.setItem('cac_notify', '1');
+        showToast('Desktop notifications enabled');
+      } else {
+        showToast('Notification permission denied');
+      }
+    } else {
+      state.notifyEnabled = false;
+      localStorage.setItem('cac_notify', '0');
+      showToast('Desktop notifications muted');
+    }
+    updateNotifyButton();
+  });
+  updateNotifyButton();
+
+  // Global keyboard shortcuts
+  window.addEventListener('keydown', (e) => {
+    if (e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      if ($('paletteModal').classList.contains('open')) closePalette();
+      else openPalette();
+    } else if (e.altKey && e.shiftKey && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      setSidebarCollapsed(!$('sidebar').classList.contains('collapsed'));
+    } else if (e.key === 'Escape' && $('paletteModal').classList.contains('open')) {
+      closePalette();
+    }
+  });
+  window.addEventListener('resize', refitAllPanes);
+
+  $('paletteModal').addEventListener('click', (e) => { if (e.target === $('paletteModal')) closePalette(); });
+  $('paletteInput').addEventListener('input', () => { state.paletteIdx = 0; renderPalette(); });
+  $('paletteInput').addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      state.paletteIdx = Math.min(state.paletteItems.length - 1, state.paletteIdx + 1);
+      renderPalette();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      state.paletteIdx = Math.max(0, state.paletteIdx - 1);
+      renderPalette();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const it = state.paletteItems[state.paletteIdx];
+      closePalette();
+      if (it) it.run();
+    }
+  });
+
+  $('btnNew').addEventListener('click', () => { $('newModal').classList.add('open'); $('newCwd').focus(); });
+  $('btnCancelNew').addEventListener('click', () => $('newModal').classList.remove('open'));
+  $('newModal').addEventListener('click', (e) => { if (e.target === $('newModal')) $('newModal').classList.remove('open'); });
+
+  $('newForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const rawCmd = $('newCmd').value.trim();
+    const body = {
+      preset: $('newPreset').value,
+      host: $('newHost').value.trim() || 'local',
+      cwd: $('newCwd').value.trim(),
+      name: $('newName').value.trim(),
+      note: $('newNote').value.trim(),
+      cmd: rawCmd ? rawCmd.split(/\s+/) : [],
+    };
+    try {
+      const res = await api('/api/sessions', { method: 'POST', body: JSON.stringify(body) });
+      $('newModal').classList.remove('open');
+      $('newName').value = '';
+      $('newCmd').value = '';
+      $('newNote').value = '';
+      await refreshSessions();
+      if (res.session) {
+        if (state.view === 'grid') setView('focus');
+        selectSessionInPane(state.activePaneIdx, res.session.id);
+      }
+      showToast(`Started ${res.session?.id || 'session'}`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $('authForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    state.token = $('authInput').value.trim();
+    localStorage.setItem('cac_token', state.token);
+    $('authModal').classList.remove('open');
+    await init();
+  });
+
+  // Multi-line prompt textarea: Shift+Enter = newline, Enter = submit
+  const promptInput = $('promptInput');
+  function resizePrompt() {
+    promptInput.style.height = 'auto';
+    promptInput.style.height = Math.min(130, promptInput.scrollHeight) + 'px';
+  }
+  promptInput.addEventListener('input', resizePrompt);
+  promptInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      $('promptForm').requestSubmit();
+    }
+  });
+  $('promptForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const id = selectedId();
+    const txt = promptInput.value;
+    if (!id || !txt) return;
+    promptInput.value = '';
+    resizePrompt();
+    try {
+      await api(`/api/sessions/${encodeURIComponent(id)}/send`, {
+        method: 'POST',
+        body: JSON.stringify({ text: txt, enter: true }),
+      });
+    } catch (err) { showToast(err.message); }
+  });
+
+  document.querySelectorAll('.quick-key').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = selectedId();
+      if (!id) return;
+      const keys = btn.dataset.keys.split(',');
+      try {
+        await api(`/api/sessions/${encodeURIComponent(id)}/send`, {
+          method: 'POST',
+          body: JSON.stringify({ keys }),
+        });
+        if (activePane().term) activePane().term.focus();
+      } catch (err) { showToast(err.message); }
+    });
+  });
+
+  $('btnNote').addEventListener('click', editActiveNote);
+  $('activeNote').addEventListener('click', editActiveNote);
+  $('btnRename').addEventListener('click', renameActiveSession);
+  $('btnLog').addEventListener('click', downloadActiveLog);
+
+  $('btnRestart').addEventListener('click', async () => {
+    const id = selectedId();
+    if (!id) return;
+    try {
+      await api(`/api/sessions/${encodeURIComponent(id)}/restart`, { method: 'POST' });
+      showToast(`Restarted ${id}`);
+    } catch (err) { showToast(err.message); }
+  });
+
+  $('btnKill').addEventListener('click', async () => {
+    const id = selectedId();
+    if (!id) return;
+    if (!confirm(`Kill session ${id}?`)) return;
+    try {
+      await api(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      disconnectPane(activePane());
+      activePane().sessionId = null;
+      await refreshSessions();
+      showToast(`Killed ${id}`);
+    } catch (err) { showToast(err.message); }
+  });
+
+  $('btnCopyAttach').addEventListener('click', async () => {
+    const s = state.sessions.find((x) => x.id === selectedId());
+    if (!s) return;
+    const cmd = s.host === 'local'
+      ? `tmux -L ${state.socketName} attach -t ${s.name}`
+      : `ssh -t ${s.host} 'tmux -L ${state.socketName} attach -t ${s.name}'`;
+    try {
+      await navigator.clipboard.writeText(cmd);
+      showToast(`Copied: ${cmd}`);
+    } catch {
+      showToast(cmd);
+    }
+  });
+
+  async function init() {
+    try {
+      const ok = await loadMetadata();
+      if (!ok) return;
+      await refreshSessions();
+      connectSSE();
+    } catch (err) {
+      if (err.message !== 'Unauthorized') showToast(err.message);
+    }
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>

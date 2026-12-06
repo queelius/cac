@@ -1,0 +1,13 @@
+[Unit]
+Description=cac (Coding Agent Console) Web UI & HTTP API
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/cac serve
+Restart=on-failure
+RestartSec=2
+Environment=PATH=%h/.local/bin:/snap/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target
