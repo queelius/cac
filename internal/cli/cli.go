@@ -20,7 +20,9 @@ import (
 
 	"github.com/queelius/cac/internal/config"
 	"github.com/queelius/cac/internal/importer"
+	"github.com/queelius/cac/internal/omni"
 	"github.com/queelius/cac/internal/server"
+	"github.com/queelius/cac/internal/themes"
 	"github.com/queelius/cac/internal/tmux"
 )
 
@@ -134,6 +136,20 @@ func (a *App) Dispatch(ctx context.Context, args []string) int {
 		return a.cmdPin(ctx, rest, false)
 	case "note":
 		return a.cmdNote(ctx, rest)
+	case "tag":
+		return a.cmdTag(ctx, rest, false)
+	case "untag":
+		return a.cmdTag(ctx, rest, true)
+	case "project":
+		return a.cmdProject(ctx, rest)
+	case "open":
+		return a.cmdOpen(ctx, rest)
+	case "themes":
+		return a.cmdThemes(rest)
+	case "omni":
+		return a.cmdOmni(ctx, rest)
+	case "dashboard", "dash":
+		return a.cmdDashboard(ctx)
 	case "pop":
 		return a.cmdPop(ctx, rest)
 	case "import":
@@ -164,6 +180,8 @@ func (a *App) cmdList(ctx context.Context, args []string) int {
 	fs.SetOutput(a.Err)
 	asJSON := fs.Bool("json", false, "output structured JSON")
 	host := fs.String("host", "", "filter to a single host (local or SSH host)")
+	tagFilter := fs.String("tag", "", "filter sessions carrying a specific tag")
+	projFilter := fs.String("project", "", "filter sessions belonging to a project")
 	noScreen := fs.Bool("no-screen", false, "skip pane capture (faster)")
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return 2
@@ -182,6 +200,31 @@ func (a *App) cmdList(ctx context.Context, args []string) int {
 		}
 	} else {
 		sessions, hostErrs = a.Client.ListAllHosts(ctx, !*noScreen)
+	}
+
+	if *tagFilter != "" || *projFilter != "" {
+		wantTag := strings.ToLower(strings.TrimSpace(*tagFilter))
+		wantProj := strings.ToLower(strings.TrimSpace(*projFilter))
+		filtered := make([]tmux.Session, 0, len(sessions))
+		for _, s := range sessions {
+			if wantProj != "" && strings.ToLower(s.Project) != wantProj {
+				continue
+			}
+			if wantTag != "" {
+				found := false
+				for _, t := range s.Tags {
+					if t == wantTag {
+						found = true
+						break
+					}
+				}
+				if !found {
+					continue
+				}
+			}
+			filtered = append(filtered, s)
+		}
+		sessions = filtered
 	}
 
 	if *asJSON {
@@ -655,6 +698,171 @@ func (a *App) cmdNote(ctx context.Context, args []string) int {
 	return 0
 }
 
+func (a *App) cmdTag(ctx context.Context, args []string, remove bool) int {
+	if len(args) < 2 {
+		if remove {
+			fmt.Fprintln(a.Err, "usage: cac untag <session> <tag...>")
+		} else {
+			fmt.Fprintln(a.Err, "usage: cac tag <session> <tag...>")
+		}
+		return 2
+	}
+	ref := tmux.ParseRef(args[0])
+	var (
+		tags []string
+		err  error
+	)
+	if remove {
+		tags, err = a.Client.RemoveTags(ctx, ref, args[1:])
+	} else {
+		tags, err = a.Client.AddTags(ctx, ref, args[1:])
+	}
+	if err != nil {
+		fmt.Fprintf(a.Err, "cac tag: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(a.Out, "%s: [%s]\n", ref.String(), strings.Join(tags, ", "))
+	return 0
+}
+
+func (a *App) cmdProject(ctx context.Context, args []string) int {
+	if len(args) < 2 {
+		fmt.Fprintln(a.Err, "usage: cac project <session> <project-name>")
+		return 2
+	}
+	ref := tmux.ParseRef(args[0])
+	if err := a.Client.SetProject(ctx, ref, args[1]); err != nil {
+		fmt.Fprintf(a.Err, "cac project: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(a.Out, "%s -> project %s\n", ref.String(), args[1])
+	return 0
+}
+
+func (a *App) cmdOpen(ctx context.Context, args []string) int {
+	if len(args) < 1 {
+		fmt.Fprintln(a.Err, "usage: cac open <session>   (prints or opens detected remote-control URL)")
+		return 2
+	}
+	ref := tmux.ParseRef(args[0])
+	sess, err := a.Client.GetSession(ctx, ref)
+	if err != nil {
+		fmt.Fprintf(a.Err, "cac open: %v\n", err)
+		return 1
+	}
+	if sess.RemoteURL == "" {
+		fmt.Fprintf(a.Err, "cac open: no remote control URL detected on %s\n", ref.String())
+		return 1
+	}
+	fmt.Fprintln(a.Out, sess.RemoteURL)
+	if a.IsTTY() {
+		if opener, err := exec.LookPath("xdg-open"); err == nil {
+			_ = exec.Command(opener, sess.RemoteURL).Start()
+		}
+	}
+	return 0
+}
+
+func (a *App) cmdThemes(args []string) int {
+	dir, _ := themes.EnsureDir("")
+	list := themes.LoadAll(dir)
+	fmt.Fprintf(a.Out, "Themes directory: %s (drop *.json files here)\n", dir)
+	for _, t := range list {
+		fmt.Fprintf(a.Out, "  %-20s %s\n", t.ID, t.Name)
+	}
+	return 0
+}
+
+func (a *App) cmdOmni(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("omni", flag.ContinueOnError)
+	fs.SetOutput(a.Err)
+	detach := fs.Bool("d", false, "stay detached")
+	if err := parseFlagsFlexible(fs, args); err != nil {
+		return 2
+	}
+	agent := "agy"
+	if fs.NArg() > 0 {
+		agent = fs.Arg(0)
+	}
+	apiBase := "http://" + a.Cfg.Listen
+	dir, err := omni.EnsureWorkspace("", apiBase)
+	if err != nil {
+		fmt.Fprintf(a.Err, "cac omni: %v\n", err)
+		return 1
+	}
+
+	if existing, err := a.Client.GetSession(ctx, tmux.ParseRef("omni")); err == nil {
+		if *detach || !a.IsTTY() {
+			fmt.Fprintln(a.Out, existing.ID)
+			return 0
+		}
+		return a.attachRef(tmux.ParseRef(existing.ID))
+	}
+
+	var cmd []string
+	if p, ok := a.Cfg.Presets[agent]; ok {
+		cmd = p.Cmd
+	} else if agent != "shell" {
+		cmd = []string{agent}
+	}
+	sess, err := a.Client.NewSession(ctx, tmux.NewOptions{
+		Name:  "omni",
+		Host:  "local",
+		Agent: agent,
+		Cwd:   dir,
+		Cmd:   cmd,
+		Note:  "Fleet commander (INSTRUCTIONS.md)",
+	})
+	if err != nil {
+		fmt.Fprintf(a.Err, "cac omni: %v\n", err)
+		return 1
+	}
+	_ = a.Client.SetPinned(ctx, tmux.ParseRef(sess.ID), true)
+	_, _ = a.Client.AddTags(ctx, tmux.ParseRef(sess.ID), []string{"omni"})
+	if *detach || !a.IsTTY() {
+		fmt.Fprintln(a.Out, sess.ID)
+		return 0
+	}
+	return a.attachRef(tmux.ParseRef(sess.ID))
+}
+
+func (a *App) cmdDashboard(ctx context.Context) int {
+	sessions, hostErrs := a.Client.ListAllHosts(ctx, true)
+	byStatus := map[tmux.Status]int{}
+	byAgent := map[string]int{}
+	byProject := map[string]int{}
+	var remoteURLs []string
+	for _, s := range sessions {
+		byStatus[s.Status]++
+		byAgent[s.Agent]++
+		if s.Project != "" {
+			byProject[s.Project]++
+		}
+		if s.RemoteURL != "" {
+			remoteURLs = append(remoteURLs, fmt.Sprintf("  %s -> %s", s.ID, s.RemoteURL))
+		}
+	}
+	fmt.Fprintf(a.Out, "=== cac Fleet Telemetry (%d sessions) ===\n", len(sessions))
+	fmt.Fprintf(a.Out, "Status:  waiting=%d  working=%d  idle=%d  exited=%d\n",
+		byStatus[tmux.StatusWaiting], byStatus[tmux.StatusWorking], byStatus[tmux.StatusIdle], byStatus[tmux.StatusExited])
+	fmt.Fprint(a.Out, "Agents: ")
+	for k, v := range byAgent {
+		fmt.Fprintf(a.Out, " %s=%d", k, v)
+	}
+	fmt.Fprintln(a.Out)
+	fmt.Fprintf(a.Out, "Projects: %d distinct\n", len(byProject))
+	if len(remoteURLs) > 0 {
+		fmt.Fprintln(a.Out, "Remote Control URLs:")
+		for _, u := range remoteURLs {
+			fmt.Fprintln(a.Out, u)
+		}
+	}
+	for _, he := range hostErrs {
+		fmt.Fprintf(a.Err, "warning: host %s unreachable: %s\n", he.Host, he.Error)
+	}
+	return 0
+}
+
 func (a *App) cmdPop(ctx context.Context, args []string) int {
 	if len(args) < 1 {
 		fmt.Fprintln(a.Err, "usage: cac pop <session>   (opens session in a new Ghostty window)")
@@ -1034,7 +1242,7 @@ Usage:
 
 Commands:
   (no args)              Interactive session picker (or tmux choose-tree if inside cac)
-  ls [--json]            List local & remote sessions with live status + tail
+  ls [--json]            List sessions (--host, --tag, --project, --no-screen)
   new [preset] [dir]     Spawn session (default: shell; presets: claude, codex, agy, shell)
                          Flags: -n/--name, -d (detach), --host, --ssh, --dir, --note, -- <cmd>
   attach [id]            Attach to session (local or name@host over SSH)
@@ -1043,6 +1251,12 @@ Commands:
   rename <id> <new>      Rename a session
   pin / unpin <id...>    Pin or unpin sessions at the top of the list
   note <id> [text...]    Attach or clear a short note on a session
+  tag / untag <id> <t..> Add or remove persistent multi-tags on a session
+  project <id> <name>    Set persistent project label on a session
+  open <id>              Print/open detected remote-control URL for a session
+  themes                 List built-in & custom themes (~/.config/cac/themes)
+  omni [agent]           Start/attach the Omni fleet-commander agent (CLAUDE/AGENTS/GEMINI.md)
+  dashboard              Print fleet telemetry summary (also available in Web UI)
   next                   Jump to next session needing attention (waiting first)
   peek <id> [-n 60]      Capture recent screen lines to stdout
   log <id> [-n 5000]     Dump full scrollback history to stdout

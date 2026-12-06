@@ -88,22 +88,91 @@ func (s *Server) handleWSAttach(w http.ResponseWriter, r *http.Request) {
 
 	doneCh := make(chan struct{})
 
-	// PTY -> WebSocket
+	// PTY -> WebSocket with micro-coalescing (up to 5ms / 32KB) so full-screen TUI repaints
+	// arrive in a single atomic WebSocket frame instead of blinking mid-clear.
 	go func() {
 		defer close(doneCh)
-		buf := make([]byte, 8192)
-		for {
-			n, err := ptmx.Read(buf)
-			if n > 0 {
-				if werr := writeWS(websocket.BinaryMessage, buf[:n]); werr != nil {
+		type readChunk struct {
+			data []byte
+			err  error
+		}
+		chunks := make(chan readChunk, 16)
+		go func() {
+			defer close(chunks)
+			buf := make([]byte, 8192)
+			for {
+				n, err := ptmx.Read(buf)
+				if n > 0 {
+					cp := make([]byte, n)
+					copy(cp, buf[:n])
+					chunks <- readChunk{data: cp}
+				}
+				if err != nil {
+					chunks <- readChunk{err: err}
 					return
 				}
 			}
-			if err != nil {
-				if err != io.EOF {
-					_ = writeWS(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "session detached"))
+		}()
+
+		const maxCoalesce = 32 * 1024
+		const coalesceWindow = 5 * time.Millisecond
+		var pending []byte
+		timer := time.NewTimer(coalesceWindow)
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timerActive := false
+
+		flush := func() bool {
+			if len(pending) == 0 {
+				return true
+			}
+			err := writeWS(websocket.BinaryMessage, pending)
+			pending = pending[:0]
+			return err == nil
+		}
+
+		for {
+			select {
+			case ch, ok := <-chunks:
+				if !ok {
+					flush()
+					return
 				}
-				return
+				if len(ch.data) > 0 {
+					pending = append(pending, ch.data...)
+					if len(pending) >= maxCoalesce {
+						if timerActive {
+							timer.Stop()
+							timerActive = false
+						}
+						if !flush() {
+							return
+						}
+					} else if !timerActive {
+						timer.Reset(coalesceWindow)
+						timerActive = true
+					}
+				}
+				if ch.err != nil {
+					if timerActive {
+						timer.Stop()
+						timerActive = false
+					}
+					flush()
+					if ch.err != io.EOF {
+						_ = writeWS(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "session detached"))
+					}
+					return
+				}
+			case <-timer.C:
+				timerActive = false
+				if !flush() {
+					return
+				}
 			}
 		}
 	}()

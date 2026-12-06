@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/queelius/cac/internal/config"
+	"github.com/queelius/cac/internal/meta"
 )
 
 const fieldSep = "\x1f"
@@ -89,8 +90,11 @@ type Session struct {
 	Command        string   `json:"command"`
 	LaunchCmd      string   `json:"launch_cmd,omitempty"`
 	Cwd            string   `json:"cwd"`
+	Project        string   `json:"project,omitempty"`
+	Tags           []string `json:"tags,omitempty"`
 	GitBranch      string   `json:"git_branch,omitempty"`
 	Note           string   `json:"note,omitempty"`
+	RemoteURL      string   `json:"remote_url,omitempty"`
 	Pinned         bool     `json:"pinned,omitempty"`
 	PaneID         string   `json:"pane_id"`
 	Dead           bool     `json:"dead"`
@@ -127,6 +131,7 @@ type NewOptions struct {
 type Client struct {
 	Cfg    *config.Config
 	Runner Runner
+	Meta   *meta.Store
 	Now    func() time.Time
 }
 
@@ -134,6 +139,7 @@ func NewClient(cfg *config.Config, runner Runner) *Client {
 	return &Client{
 		Cfg:    cfg,
 		Runner: runner,
+		Meta:   meta.Open(""),
 		Now:    time.Now,
 	}
 }
@@ -181,11 +187,14 @@ func (c *Client) ListSessions(ctx context.Context, host string, includeScreen bo
 		"#{@cac_cmd}",
 		"#{@cac_note}",
 		"#{@cac_pinned}",
+		"#{@cac_project}",
+		"#{@cac_tags}",
+		"#{@cac_remote_url}",
 		"#{pane_width}",
 		"#{pane_height}",
 	}, fieldSep)
 
-	stdout, stderr, err := c.Runner.Run(ctx, host, nil, "list-panes", "-a", "-f", "#{==:#{pane_active},1}", "-F", format)
+	stdout, stderr, err := c.Runner.Run(ctx, host, nil, "list-panes", "-a", "-f", "#{&&:#{window_active},#{pane_active}}", "-F", format)
 	if err != nil {
 		if isNoServerErr(stderr) || isNoServerErr(err.Error()) {
 			return []Session{}, nil
@@ -209,7 +218,7 @@ func (c *Client) ListSessions(ctx context.Context, host string, includeScreen bo
 			continue
 		}
 		parts := strings.Split(line, fieldSep)
-		if len(parts) < 17 {
+		if len(parts) < 20 {
 			continue
 		}
 		name := parts[0]
@@ -232,8 +241,11 @@ func (c *Client) ListSessions(ctx context.Context, host string, includeScreen bo
 		launchCmd := parts[12]
 		note := parts[13]
 		pinned := parts[14] == "1" || parts[14] == "true"
-		width, _ := strconv.Atoi(parts[15])
-		height, _ := strconv.Atoi(parts[16])
+		tmuxProject := strings.TrimSpace(parts[15])
+		tmuxTags := meta.ParseTagCSV(parts[16])
+		remoteURL := strings.TrimSpace(parts[17])
+		width, _ := strconv.Atoi(parts[18])
+		height, _ := strconv.Atoi(parts[19])
 
 		idleSec := int64(0)
 		if activity > 0 && nowSec >= activity {
@@ -241,6 +253,11 @@ func (c *Client) ListSessions(ctx context.Context, host string, includeScreen bo
 		}
 
 		ref := SessionRef{Name: name, Host: host}
+		proj := tmuxProject
+		tags := tmuxTags
+		if c.Meta != nil {
+			proj, tags = c.Meta.Lookup(ref.String(), parts[2], tmuxProject, tmuxTags)
+		}
 		s := Session{
 			ID:             ref.String(),
 			Name:           name,
@@ -249,7 +266,10 @@ func (c *Client) ListSessions(ctx context.Context, host string, includeScreen bo
 			Command:        parts[3],
 			LaunchCmd:      launchCmd,
 			Cwd:            parts[2],
+			Project:        proj,
+			Tags:           tags,
 			Note:           note,
+			RemoteURL:      remoteURL,
 			Pinned:         pinned,
 			PaneID:         parts[1],
 			Dead:           dead,
@@ -261,16 +281,13 @@ func (c *Client) ListSessions(ctx context.Context, host string, includeScreen bo
 			Width:          width,
 			Height:         height,
 		}
-		if host == "local" && s.Cwd != "" {
-			s.GitBranch = detectGitBranch(s.Cwd)
-		}
 		hooks[name] = hookInfo{status: hookStatus, ts: hookTS}
 		sessions = append(sessions, s)
 	}
 
-	if includeScreen && len(sessions) > 0 {
+	if len(sessions) > 0 {
 		var wg sync.WaitGroup
-		sem := make(chan struct{}, 8)
+		sem := make(chan struct{}, 10)
 		for i := range sessions {
 			wg.Add(1)
 			go func(idx int) {
@@ -278,23 +295,40 @@ func (c *Client) ListSessions(ctx context.Context, host string, includeScreen bo
 				sem <- struct{}{}
 				defer func() { <-sem }()
 
-				ref := SessionRef{Name: sessions[idx].Name, Host: host}
-				screen, err := c.CapturePane(ctx, ref, 30, false)
+				if host == "local" && sessions[idx].Cwd != "" {
+					branch, root := detectGitInfo(sessions[idx].Cwd)
+					sessions[idx].GitBranch = branch
+					if sessions[idx].Project == "" {
+						if root != "" {
+							sessions[idx].Project = filepath.Base(root)
+						} else {
+							sessions[idx].Project = filepath.Base(sessions[idx].Cwd)
+						}
+					}
+				} else if sessions[idx].Project == "" && sessions[idx].Cwd != "" {
+					sessions[idx].Project = filepath.Base(sessions[idx].Cwd)
+				}
+
 				hi := hooks[sessions[idx].Name]
-				if err == nil {
-					sessions[idx].Status = ClassifyStatus(sessions[idx].Dead, hi.status, hi.ts, sessions[idx].LastActivityAt, screen, now)
-					sessions[idx].Tail = TailPreview(screen, 4)
+				if includeScreen {
+					ref := SessionRef{Name: sessions[idx].Name, Host: host}
+					screen, err := c.CapturePane(ctx, ref, 60, false)
+					if err == nil {
+						sessions[idx].Status = ClassifyStatus(sessions[idx].Dead, hi.status, hi.ts, sessions[idx].LastActivityAt, screen, now)
+						sessions[idx].Tail = TailPreview(screen, 4)
+						if u := DetectRemoteURL(screen); u != "" && u != sessions[idx].RemoteURL {
+							sessions[idx].RemoteURL = u
+							_ = c.SetOption(ctx, ref, "@cac_remote_url", u)
+						}
+					} else {
+						sessions[idx].Status = ClassifyStatus(sessions[idx].Dead, hi.status, hi.ts, sessions[idx].LastActivityAt, "", now)
+					}
 				} else {
 					sessions[idx].Status = ClassifyStatus(sessions[idx].Dead, hi.status, hi.ts, sessions[idx].LastActivityAt, "", now)
 				}
 			}(i)
 		}
 		wg.Wait()
-	} else {
-		for i := range sessions {
-			hi := hooks[sessions[i].Name]
-			sessions[i].Status = ClassifyStatus(sessions[i].Dead, hi.status, hi.ts, sessions[i].LastActivityAt, "", now)
-		}
 	}
 
 	sortSessions(sessions)
@@ -531,6 +565,9 @@ func (c *Client) RenameSession(ctx context.Context, ref SessionRef, newName stri
 	}
 	newRef := SessionRef{Name: clean, Host: ref.Host}
 	_, _, _ = c.Runner.Run(ctx, ref.Host, nil, "set-environment", "-t", clean, "CAC_SESSION", newRef.String())
+	if c.Meta != nil {
+		_ = c.Meta.RenameSession(ref.String(), newRef.String())
+	}
 	return c.GetSession(ctx, newRef)
 }
 
@@ -563,6 +600,83 @@ func (c *Client) SetPinned(ctx context.Context, ref SessionRef, pinned bool) err
 // SetNote sets or clears the @cac_note user option on a session.
 func (c *Client) SetNote(ctx context.Context, ref SessionRef, note string) error {
 	return c.SetOption(ctx, ref, "@cac_note", strings.TrimSpace(note))
+}
+
+// SetProject sets a persistent project label on the session and its directory.
+func (c *Client) SetProject(ctx context.Context, ref SessionRef, project string) error {
+	ref = ref.Normalized()
+	project = strings.TrimSpace(project)
+	if err := c.SetOption(ctx, ref, "@cac_project", project); err != nil {
+		return err
+	}
+	if c.Meta != nil {
+		cwd := ""
+		if sess, err := c.GetSession(ctx, ref); err == nil {
+			cwd = sess.Cwd
+		}
+		return c.Meta.SetProject(ref.String(), cwd, project)
+	}
+	return nil
+}
+
+// SetTags replaces the tags on a session (persisted in tmux and meta.json).
+func (c *Client) SetTags(ctx context.Context, ref SessionRef, tags []string) ([]string, error) {
+	ref = ref.Normalized()
+	clean := meta.NormalizeTags(tags)
+	if err := c.SetOption(ctx, ref, "@cac_tags", strings.Join(clean, ",")); err != nil {
+		return nil, err
+	}
+	if c.Meta != nil {
+		cwd := ""
+		if sess, err := c.GetSession(ctx, ref); err == nil {
+			cwd = sess.Cwd
+		}
+		return c.Meta.SetTags(ref.String(), cwd, clean)
+	}
+	return clean, nil
+}
+
+// AddTags appends tags to a session (persisted in tmux and meta.json).
+func (c *Client) AddTags(ctx context.Context, ref SessionRef, tags []string) ([]string, error) {
+	ref = ref.Normalized()
+	sess, err := c.GetSession(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	merged := meta.NormalizeTags(append(append([]string{}, sess.Tags...), tags...))
+	if err := c.SetOption(ctx, ref, "@cac_tags", strings.Join(merged, ",")); err != nil {
+		return nil, err
+	}
+	if c.Meta != nil {
+		return c.Meta.AddTags(ref.String(), sess.Cwd, merged)
+	}
+	return merged, nil
+}
+
+// RemoveTags removes tags from a session (persisted in tmux and meta.json).
+func (c *Client) RemoveTags(ctx context.Context, ref SessionRef, tags []string) ([]string, error) {
+	ref = ref.Normalized()
+	sess, err := c.GetSession(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	rem := make(map[string]bool, len(tags))
+	for _, t := range meta.NormalizeTags(tags) {
+		rem[t] = true
+	}
+	var kept []string
+	for _, t := range sess.Tags {
+		if !rem[t] {
+			kept = append(kept, t)
+		}
+	}
+	if err := c.SetOption(ctx, ref, "@cac_tags", strings.Join(kept, ",")); err != nil {
+		return nil, err
+	}
+	if c.Meta != nil {
+		return c.Meta.RemoveTags(ref.String(), sess.Cwd, tags)
+	}
+	return kept, nil
 }
 
 // WaitForStatus polls a session until its status matches any target status or ctx expires.
@@ -630,13 +744,20 @@ func randomHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
-func detectGitBranch(dir string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+func detectGitInfo(dir string) (branch string, topLevel string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--abbrev-ref", "HEAD")
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--abbrev-ref", "HEAD", "--show-toplevel")
 	out, err := cmd.Output()
 	if err != nil {
-		return ""
+		return "", ""
 	}
-	return strings.TrimSpace(string(out))
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) >= 1 {
+		branch = strings.TrimSpace(lines[0])
+	}
+	if len(lines) >= 2 {
+		topLevel = strings.TrimSpace(lines[1])
+	}
+	return branch, topLevel
 }

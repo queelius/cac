@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/queelius/cac/internal/config"
+	"github.com/queelius/cac/internal/meta"
 )
 
 func TestParseRefAndSanitize(t *testing.T) {
@@ -62,6 +63,26 @@ func TestClassifyStatus(t *testing.T) {
 	}
 }
 
+func TestTailPreviewFiltersChromeAndDetectsRemoteURL(t *testing.T) {
+	sample := `
+Some actual summary line about the proof.
+Let me know if you want to revise any post.
+────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────
+? for shortcuts                                 auto · Gemini 4 Neon · high
+`
+	tail := TailPreview(sample, 2)
+	if len(tail) != 2 || tail[1] != "Let me know if you want to revise any post." {
+		t.Fatalf("expected meaningful tail lines, got %#v", tail)
+	}
+
+	withURL := "Remote control active: https://claude.ai/code/session_01ABC123.\nReady.\n"
+	if got := DetectRemoteURL(withURL); got != "https://claude.ai/code/session_01ABC123" {
+		t.Fatalf("expected claude remote URL, got %q", got)
+	}
+}
+
 func TestIntegrationTmuxLifecycle(t *testing.T) {
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux not installed")
@@ -74,6 +95,7 @@ func TestIntegrationTmuxLifecycle(t *testing.T) {
 
 	runner := NewExecRunner(cfg, false)
 	client := NewClient(cfg, runner)
+	client.Meta = meta.Open(t.TempDir() + "/meta.json")
 	ctx := context.Background()
 
 	t.Cleanup(func() {

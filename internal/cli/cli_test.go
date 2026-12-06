@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/queelius/cac/internal/config"
+	"github.com/queelius/cac/internal/meta"
 	"github.com/queelius/cac/internal/tmux"
 )
 
@@ -27,6 +28,7 @@ func TestCLIEndToEnd(t *testing.T) {
 
 	runner := tmux.NewExecRunner(cfg, false)
 	client := tmux.NewClient(cfg, runner)
+	client.Meta = meta.Open(t.TempDir() + "/meta.json")
 
 	t.Cleanup(func() {
 		_, _, _ = runner.Run(context.Background(), "local", nil, "kill-server")

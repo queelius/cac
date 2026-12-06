@@ -37,12 +37,17 @@ cac new claude ~/github/myrepo -d
 cac new codex  ~/github/myrepo -d
 cac new agy    ~/github/myrepo -d
 
-# Pin, annotate, rename, dump logs, or pop a session into its own Ghostty window
+# Organize with persistent projects & multi-tags, annotate, dump logs, or pop into Ghostty
 cac pin myrepo
+cac tag myrepo math lean paper
+cac project myrepo pequalnp
 cac note myrepo "waiting on benchmark"
-cac rename old-name new-name
+cac open myrepo                        # print/open detected remote-control URL
 cac log myrepo -n 5000 > session.log
 cac pop myrepo
+cac omni                               # launch Omni fleet commander (CLAUDE/AGENTS/GEMINI.md)
+cac dashboard                          # print fleet telemetry summary
+cac themes                             # list built-in & custom ~/.config/cac/themes/*.json
 
 # Discover & safely import idle Ghostty tabs (active tabs bypassed by default)
 cac import ghostty                     # dry-run preview
@@ -81,11 +86,12 @@ Pass `-v` before any command (`cac -v ls`) to print the exact underlying `tmux` 
 
 Open `http://127.0.0.1:7681` (or tunnel remotely via `ssh -L 7681:127.0.0.1:7681 mybox`, or bind on Tailscale with `--token`):
 
-- **Live sidebar (SSE):** resizable & hidable (`☰` or `Alt+Shift+S`), stable sort selector (`A–Z`, `Recent`, `Status`, `Newest`), one-click **Pin (`★`)**, unread output dots, inline session notes, and opt-in desktop notifications (`🔔`) + tab title badge.
-- **Full interactive terminal (`xterm.js` over WebSocket PTY):** colors, mouse scroll, resize, copy/paste, and **`Shift+Enter`** for newlines without submitting (both in the live terminal and the multi-line quick prompt bar). Closing the tab detaches cleanly without killing the session.
-- **Interactive 2-up Split & Fleet Grid modes:** run two live terminals side-by-side (`Split`) or scan every agent's screen at once (`Grid`).
-- **Command Palette (`Alt+K`):** instant fuzzy jump to any session or action.
-- **Quick controls:** `+ New`, `Note`, `Rename`, `Log` (downloads 5000-line scrollback), `Copy CLI`, `Ctrl-C`, `Esc`, `y↵`, `Restart`, `Kill`.
+- **Themes (`~/.config/cac/themes/*.json`):** 7 built-in themes (Gruvbox Dark, GitHub Dark, Tokyo Night, Catppuccin Mocha, Dracula, Nord, Solarized Light) plus custom JSON themes updating both UI chrome and live `xterm.js` palettes instantly.
+- **Fast, zero-blink WebGL terminal + Composer:** WebGL renderer, 5ms PTY WebSocket coalescing, debounced resize, and an upward-expanding bottom Composer (`Enter` sends, `Shift+Enter` inserts newline with zero terminal flicker, `↑`/`↓` prompt history, **`Ctrl+V` / attach image paste**).
+- **KaTeX Math, Markdown & Inline Graphics (`∑ Render`, `Alt+M`):** toggleable HTML reader rendering clean scrollback with KaTeX math (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`), GFM tables, `:cac:img /path.png` / detected local plots, and `:cac:note` callouts.
+- **Persistent Projects & Multi-Tag Sidebar:** group by `Flat | Project | Tag` (sessions with multiple tags appear under each tag), filter by tag chips, persisted across restarts in `~/.local/state/cac/meta.json`.
+- **Remote Control URL Detection:** automatically detects `claude.ai/code/...`, Antigravity remote, Codex cloud, and tunnel URLs and surfaces a clickable **`↗ Remote`** link.
+- **Interactive 2-up Split, Fleet Grid, Telemetry Dashboard & Omni:** side-by-side live terminals, fleet cards, telemetry breakdown, and one-click **`✦ Omni`** fleet-commander launcher (`~/.local/state/cac/omni/INSTRUCTIONS.md` symlinked to `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`).
 
 ---
 

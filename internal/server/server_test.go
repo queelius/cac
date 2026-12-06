@@ -17,6 +17,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/queelius/cac/internal/config"
+	"github.com/queelius/cac/internal/meta"
 	"github.com/queelius/cac/internal/tmux"
 )
 
@@ -34,6 +35,7 @@ func setupTestServer(t *testing.T, token string) (*httptest.Server, *tmux.Client
 
 	runner := tmux.NewExecRunner(cfg, false)
 	client := tmux.NewClient(cfg, runner)
+	client.Meta = meta.Open(t.TempDir() + "/meta.json")
 	srv := New(cfg, client)
 	ts := httptest.NewServer(srv.Handler())
 
@@ -245,6 +247,42 @@ func TestHTTPAPIAndAuthAndWebSocketPTY(t *testing.T) {
 	if res.StatusCode != 200 || gotSess2["session"].(map[string]any)["note"] != "tracking auth bug" {
 		t.Fatalf("expected note on session, got %v", gotSess2)
 	}
+
+	// Verify /api/themes, /tags, /project, and image upload + /api/file serving.
+	res, thData := doJSON("GET", "/api/themes", nil)
+	if res.StatusCode != 200 || thData["themes"] == nil {
+		t.Fatalf("GET /api/themes failed: %d %v", res.StatusCode, thData)
+	}
+	res, tagData := doJSON("POST", "/api/sessions/api-demo/tags", map[string]any{"tags": []string{"math", "lean"}})
+	if res.StatusCode != 200 || tagData["tags"] == nil {
+		t.Fatalf("POST /tags failed: %d %v", res.StatusCode, tagData)
+	}
+	res, projData := doJSON("POST", "/api/sessions/api-demo/project", map[string]any{"project": "demo-proj"})
+	if res.StatusCode != 200 || projData["project"] != "demo-proj" {
+		t.Fatalf("POST /project failed: %d %v", res.StatusCode, projData)
+	}
+
+	// Upload a tiny PNG and fetch it back via /api/file.
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+	upReq, _ := http.NewRequest("POST", ts.URL+"/api/upload", bytes.NewReader(pngBytes))
+	upReq.Header.Set("Authorization", "Bearer "+tok)
+	upReq.Header.Set("Content-Type", "image/png")
+	upRes, err := http.DefaultClient.Do(upReq)
+	if err != nil || upRes.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/upload failed: resp=%v err=%v", upRes, err)
+	}
+	var upOut map[string]any
+	_ = json.NewDecoder(upRes.Body).Decode(&upOut)
+	upRes.Body.Close()
+	imgPath, _ := upOut["path"].(string)
+	t.Cleanup(func() { _ = os.Remove(imgPath) })
+	imgReq, _ := http.NewRequest("GET", ts.URL+"/api/file?path="+imgPath, nil)
+	imgReq.Header.Set("Authorization", "Bearer "+tok)
+	imgRes, err := http.DefaultClient.Do(imgReq)
+	if err != nil || imgRes.StatusCode != 200 {
+		t.Fatalf("GET /api/file failed: resp=%v err=%v", imgRes, err)
+	}
+	imgRes.Body.Close()
 
 	// Rename via POST /api/sessions/api-demo/rename -> api-renamed.
 	res, renData := doJSON("POST", "/api/sessions/api-demo/rename", map[string]any{"name": "api-renamed"})

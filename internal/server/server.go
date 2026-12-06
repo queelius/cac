@@ -2,16 +2,23 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/queelius/cac/internal/config"
+	"github.com/queelius/cac/internal/omni"
+	"github.com/queelius/cac/internal/themes"
 	"github.com/queelius/cac/internal/tmux"
 )
 
@@ -49,6 +56,7 @@ func (s *Server) routes() {
 
 	// Structured REST API
 	s.mux.HandleFunc("GET /api/presets", s.withAuth(s.handlePresets))
+	s.mux.HandleFunc("GET /api/themes", s.withAuth(s.handleThemes))
 	s.mux.HandleFunc("GET /api/sessions", s.withAuth(s.handleListSessions))
 	s.mux.HandleFunc("POST /api/sessions", s.withAuth(s.handleCreateSession))
 	s.mux.HandleFunc("GET /api/sessions/{id}", s.withAuth(s.handleGetSession))
@@ -59,8 +67,13 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/sessions/{id}/rename", s.withAuth(s.handleRename))
 	s.mux.HandleFunc("POST /api/sessions/{id}/pin", s.withAuth(s.handlePin))
 	s.mux.HandleFunc("POST /api/sessions/{id}/note", s.withAuth(s.handleNote))
+	s.mux.HandleFunc("POST /api/sessions/{id}/tags", s.withAuth(s.handleTags))
+	s.mux.HandleFunc("POST /api/sessions/{id}/project", s.withAuth(s.handleProject))
 	s.mux.HandleFunc("POST /api/sessions/{id}/status", s.withAuth(s.handleSetStatus))
 	s.mux.HandleFunc("DELETE /api/sessions/{id}", s.withAuth(s.handleDeleteSession))
+	s.mux.HandleFunc("POST /api/omni", s.withAuth(s.handleLaunchOmni))
+	s.mux.HandleFunc("POST /api/upload", s.withAuth(s.handleUpload))
+	s.mux.HandleFunc("GET /api/file", s.withAuth(s.handleServeImageFile))
 
 	// Streaming & interactive PTY
 	s.mux.HandleFunc("GET /api/events", s.withAuth(s.handleEvents))
@@ -109,6 +122,14 @@ func (s *Server) handlePresets(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"presets": s.Cfg.Presets,
 		"hosts":   append([]string{"local"}, s.Cfg.HostNames()...),
+	})
+}
+
+func (s *Server) handleThemes(w http.ResponseWriter, r *http.Request) {
+	dir, _ := themes.EnsureDir("")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"dir":    dir,
+		"themes": themes.LoadAll(dir),
 	})
 }
 
@@ -210,11 +231,15 @@ func (s *Server) handleScreen(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	ansi := r.URL.Query().Get("ansi") == "1" || r.URL.Query().Get("ansi") == "true"
+	cleanMode := r.URL.Query().Get("clean") == "1" || r.URL.Query().Get("clean") == "true"
 
-	text, err := s.Client.CapturePane(r.Context(), ref, lines, ansi)
+	text, err := s.Client.CapturePane(r.Context(), ref, lines, ansi && !cleanMode)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, err.Error())
 		return
+	}
+	if cleanMode {
+		text = tmux.CleanTranscript(text)
 	}
 	sess, _ := s.Client.GetSession(r.Context(), ref)
 	status := tmux.StatusIdle
@@ -377,6 +402,55 @@ func (s *Server) handleNote(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": ref.String(), "note": strings.TrimSpace(req.Note)})
 }
 
+func (s *Server) handleTags(w http.ResponseWriter, r *http.Request) {
+	ref := tmux.ParseRef(r.PathValue("id"))
+	var req struct {
+		Tags   []string `json:"tags"`
+		Add    []string `json:"add"`
+		Remove []string `json:"remove"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	var (
+		out []string
+		err error
+	)
+	switch {
+	case len(req.Add) > 0:
+		out, err = s.Client.AddTags(r.Context(), ref, req.Add)
+	case len(req.Remove) > 0:
+		out, err = s.Client.RemoveTags(r.Context(), ref, req.Remove)
+	default:
+		out, err = s.Client.SetTags(r.Context(), ref, req.Tags)
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if out == nil {
+		out = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": ref.String(), "tags": out})
+}
+
+func (s *Server) handleProject(w http.ResponseWriter, r *http.Request) {
+	ref := tmux.ParseRef(r.PathValue("id"))
+	var req struct {
+		Project string `json:"project"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body: expected {\"project\": \"...\"}")
+		return
+	}
+	if err := s.Client.SetProject(r.Context(), ref, req.Project); err != nil {
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": ref.String(), "project": strings.TrimSpace(req.Project)})
+}
+
 func (s *Server) handleSetStatus(w http.ResponseWriter, r *http.Request) {
 	ref := tmux.ParseRef(r.PathValue("id"))
 	var req struct {
@@ -405,6 +479,148 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": ref.String()})
+}
+
+func (s *Server) handleLaunchOmni(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Agent string `json:"agent"` // agy, claude, codex, or shell
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&req)
+	}
+	if req.Agent == "" {
+		req.Agent = "agy"
+	}
+	base := "http://" + r.Host
+	if r.TLS != nil {
+		base = "https://" + r.Host
+	}
+	dir, err := omni.EnsureWorkspace("", base)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	// Reuse existing "omni" session if already running.
+	if existing, err := s.Client.GetSession(r.Context(), tmux.ParseRef("omni")); err == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"session": existing, "workspace": dir, "reused": true})
+		return
+	}
+	var cmd []string
+	if p, ok := s.Cfg.Presets[req.Agent]; ok {
+		cmd = p.Cmd
+	} else if req.Agent != "shell" {
+		cmd = []string{req.Agent}
+	}
+	sess, err := s.Client.NewSession(r.Context(), tmux.NewOptions{
+		Name:  "omni",
+		Host:  "local",
+		Agent: req.Agent,
+		Cwd:   dir,
+		Cmd:   cmd,
+		Note:  "Fleet commander (INSTRUCTIONS.md)",
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_ = s.Client.SetPinned(r.Context(), tmux.ParseRef(sess.ID), true)
+	_, _ = s.Client.AddTags(r.Context(), tmux.ParseRef(sess.ID), []string{"omni"})
+	sess, _ = s.Client.GetSession(r.Context(), tmux.ParseRef(sess.ID))
+	writeJSON(w, http.StatusCreated, map[string]any{"session": sess, "workspace": dir, "reused": false})
+}
+
+func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
+	// Accept raw image body or multipart upload (up to 20MB), save into /tmp/cac-uploads/
+	r.Body = http.MaxBytesReader(w, r.Body, 20<<20)
+	var (
+		data []byte
+		ext  = ".png"
+		err  error
+	)
+	ct := r.Header.Get("Content-Type")
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err = r.ParseMultipartForm(20 << 20); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid multipart upload: "+err.Error())
+			return
+		}
+		f, hdr, err := r.FormFile("file")
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "missing 'file' form field")
+			return
+		}
+		defer f.Close()
+		if e := strings.ToLower(filepath.Ext(hdr.Filename)); isAllowedImageExt(e) {
+			ext = e
+		}
+		data, err = io.ReadAll(f)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "read upload: "+err.Error())
+			return
+		}
+	} else {
+		switch {
+		case strings.Contains(ct, "jpeg"), strings.Contains(ct, "jpg"):
+			ext = ".jpg"
+		case strings.Contains(ct, "webp"):
+			ext = ".webp"
+		case strings.Contains(ct, "gif"):
+			ext = ".gif"
+		case strings.Contains(ct, "svg"):
+			ext = ".svg"
+		}
+		data, err = io.ReadAll(r.Body)
+		if err != nil || len(data) == 0 {
+			writeJSONError(w, http.StatusBadRequest, "empty upload body")
+			return
+		}
+	}
+
+	dir := filepath.Join(os.TempDir(), fmt.Sprintf("cac-uploads-%d", os.Getuid()))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	rb := make([]byte, 4)
+	_, _ = rand.Read(rb)
+	filename := fmt.Sprintf("img-%s-%s%s", time.Now().Format("20060102-150405"), hex.EncodeToString(rb), ext)
+	fullPath := filepath.Join(dir, filename)
+	if err := os.WriteFile(fullPath, data, 0o600); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"path": fullPath,
+		"url":  "/api/file?path=" + fullPath,
+		"size": len(data),
+	})
+}
+
+func (s *Server) handleServeImageFile(w http.ResponseWriter, r *http.Request) {
+	p := strings.TrimSpace(r.URL.Query().Get("path"))
+	if p == "" || !filepath.IsAbs(p) {
+		writeJSONError(w, http.StatusBadRequest, "absolute image path required")
+		return
+	}
+	clean := filepath.Clean(p)
+	if !isAllowedImageExt(strings.ToLower(filepath.Ext(clean))) {
+		writeJSONError(w, http.StatusForbidden, "only image files (.png, .jpg, .jpeg, .gif, .webp, .svg) are served")
+		return
+	}
+	fi, err := os.Stat(clean)
+	if err != nil || fi.IsDir() {
+		writeJSONError(w, http.StatusNotFound, "image not found")
+		return
+	}
+	http.ServeFile(w, r, clean)
+}
+
+func isAllowedImageExt(ext string) bool {
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
@@ -521,6 +737,17 @@ POST   %s/api/sessions/{id}/note
        Body: {"note": "waiting on clab job"}
        -> {ok, id, note}
 
+POST   %s/api/sessions/{id}/tags
+       Body: {"tags": ["math","lean"]}  OR  {"add": ["paper"]}  OR  {"remove": ["wip"]}
+       -> {ok, id, tags}
+
+POST   %s/api/sessions/{id}/project
+       Body: {"project": "my-project"}
+       -> {ok, id, project}
+
+GET    %s/api/themes
+       -> {dir, themes: [{id, name, ui, xterm}]}
+
 POST   %s/api/sessions/{id}/status
        Body: {"status": "working|waiting|idle"}
 
@@ -545,7 +772,7 @@ curl -s -X POST %s/api/sessions/demo/send -d '{"keys":["C-c"]}'
 curl -s -X DELETE %s/api/sessions/demo
 `,
 		Version, s.Cfg.Socket, s.Cfg.Socket,
-		base, base, base, base, base, base, base, base, base, base, base, base, base, base, base,
+		base, base, base, base, base, base, base, base, base, base, base, base, base, base, base, base, base, base,
 		strings.Replace(base, "http", "ws", 1),
 		base, base, base, base, base,
 	)
