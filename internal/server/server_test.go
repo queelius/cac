@@ -296,3 +296,90 @@ func TestHTTPAPIAndAuthAndWebSocketPTY(t *testing.T) {
 		t.Fatalf("delete failed: %d", res.StatusCode)
 	}
 }
+
+func TestReaderJSWrappedDisplayMath(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+
+	script := `
+const assert = require('assert');
+const { renderReaderHTML } = require('./web/reader.js');
+
+const rendered = [];
+const fakeKatex = {
+  renderToString(expr, opts) {
+    rendered.push({ expr, displayMode: !!opts.displayMode });
+    return '<KATEX mode="' + (opts.displayMode ? 'display' : 'inline') + '">' + expr + '</KATEX>';
+  }
+};
+const fakeMarked = {
+  parse(md) {
+    // Simulate marked with breaks: true + _emphasis_ to verify math was protected BEFORE markdown!
+    return md
+      .replace(/_([^_]+)_/g, '<em>$1</em>')
+      .split(/\n\n+/)
+      .map((p) => '<p>' + p.replace(/\n/g, '<br>') + '</p>')
+      .join('\n');
+  }
+};
+
+const input = [
+  'Single-line: $$E = mc^2$$ and one-char $$x$$.',
+  '',
+  'Wrapped 3-line display equation (like tmux/TUI wrapping):',
+  '$$ \\sum_{n=1}^{\\infty} \\frac{a_i - b_j}{n^2}',
+  '  + \\int_0^{\\infty} e^{-x_1 - x_2} \\, dx',
+  '  = \\frac{\\pi^2}{6} $$',
+  '',
+  'Multi-line bracket display:',
+  '\\[',
+  '  \\begin{aligned}',
+  '    x_1 &= a + b \\\\',
+  '    x_2 &= c + d',
+  '  \\end{aligned}',
+  '\\]',
+  '',
+  'Inline math $a_1 + b_2$ and wrapped inline $u_1',
+  '  + v_2$ plus currency $5 and $10.',
+  '',
+  'Literal ellipsis prose: $$ ... $$ and code ' + String.fromCharCode(96) + '$$raw_code$$' + String.fromCharCode(96) + '.',
+  '',
+  String.fromCharCode(96, 96, 96) + 'latex',
+  '$$in_fenced_code$$',
+  String.fromCharCode(96, 96, 96),
+].join('\n');
+
+const html = renderReaderHTML(input, { katex: fakeKatex, marked: fakeMarked });
+
+// 1. Wrapped 3-line $$...$$ rendered as display math WITHOUT <br> or <em> corruption!
+const wrappedCall = rendered.find((r) => r.displayMode && r.expr.includes('\\sum_{n=1}') && r.expr.includes('\\frac{\\pi^2}{6}'));
+assert(wrappedCall, 'expected wrapped 3-line $$...$$ to render via KaTeX: ' + JSON.stringify(rendered));
+for (const m of html.matchAll(/<KATEX[^>]*>([\s\S]*?)<\/KATEX>/g)) {
+  assert(!m[1].includes('<em>') && !m[1].includes('<br>'), 'math block corrupted by markdown: ' + m[1]);
+}
+
+// 2. Single-line and 1-char $$x$$ rendered as display math
+assert(rendered.some((r) => r.displayMode && r.expr === 'E = mc^2'), 'missing single-line display');
+assert(rendered.some((r) => r.displayMode && r.expr === 'x'), 'missing 1-char display');
+
+// 3. Multi-line \[...\] preserved \\ linebreaks
+const alignedCall = rendered.find((r) => r.displayMode && r.expr.includes('\\begin{aligned}') && r.expr.includes('\\\\'));
+assert(alignedCall, 'expected \\[...\\] aligned block with \\\\ preserved');
+
+// 4. Inline $a_1 + b_2$ and wrapped inline $u_1 + v_2$ rendered, currency $5/$10 skipped
+assert(rendered.some((r) => !r.displayMode && r.expr === 'a_1 + b_2'), 'missing inline math');
+assert(rendered.some((r) => !r.displayMode && r.expr === 'u_1 + v_2'), 'missing wrapped inline math');
+assert(!rendered.some((r) => r.expr.includes('5 and')), 'currency "$5 and $10" must not render as math');
+
+// 5. Literal $$ ... $$ and code blocks/spans NOT rendered as KaTeX
+assert(!rendered.some((r) => r.expr.includes('...')), 'literal $$ ... $$ must not render as math');
+assert(!rendered.some((r) => r.expr.includes('raw_code') || r.expr.includes('in_fenced_code')), 'code math must stay raw');
+console.log('reader.js math tests passed:', rendered.length, 'expressions');
+`
+	cmd := exec.Command("node", "-e", script)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("reader.js test failed: %v\n%s", err, string(out))
+	}
+}

@@ -83,6 +83,25 @@ Let me know if you want to revise any post.
 	}
 }
 
+func TestCleanTranscriptPreservesWrappedDisplayMath(t *testing.T) {
+	raw := `Here is a long wrapped equation:
+$$
+  \sum_{n=1}^{\infty} \frac{1}{n^2}
+  + x_1 - x_2 - x_3 - x_4
+  = \frac{\pi^2}{6}
+$$
+────────────────────────────────────────────────────────
+? for shortcuts
+`
+	cleaned := CleanTranscript(raw)
+	if !strings.Contains(cleaned, `x_1 - x_2 - x_3 - x_4`) {
+		t.Fatalf("CleanTranscript dropped math line with hyphens/underscores:\n%s", cleaned)
+	}
+	if !strings.Contains(cleaned, `$$`) || strings.Contains(cleaned, "? for shortcuts") {
+		t.Fatalf("unexpected cleaned transcript:\n%s", cleaned)
+	}
+}
+
 func TestIntegrationTmuxLifecycle(t *testing.T) {
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux not installed")

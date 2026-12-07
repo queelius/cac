@@ -25,6 +25,9 @@ import (
 //go:embed web/index.html
 var indexHTML []byte
 
+//go:embed web/reader.js
+var readerJS []byte
+
 const Version = "0.1.0"
 
 // Server serves the HTTP/JSON API, SSE event stream, WebSocket PTY bridge, and embedded Web UI.
@@ -51,6 +54,7 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) routes() {
 	// Public shell & discovery
 	s.mux.HandleFunc("GET /", s.handleIndex)
+	s.mux.HandleFunc("GET /reader.js", s.handleReaderJS)
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
 	s.mux.HandleFunc("GET /llms.txt", s.handleLLMsTxt)
 
@@ -106,6 +110,12 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write(indexHTML)
+}
+
+func (s *Server) handleReaderJS(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(readerJS)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {

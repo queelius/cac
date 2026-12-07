@@ -146,20 +146,30 @@ func isTUIChromeLine(line string) bool {
 		return true
 	}
 
-	// Mostly horizontal border / rule characters (e.g. "─────── prepared-in-advance ─")
-	ruleCount := 0
-	total := 0
-	for _, r := range trimmed {
-		if unicode.IsSpace(r) {
-			continue
+	// Pure Unicode box-drawing rules (e.g. "─────── prepared-in-advance ─")
+	// Never treat lines containing LaTeX backslashes or math delimiters as horizontal rules.
+	if !strings.ContainsAny(trimmed, `\$`) {
+		boxCount := 0
+		asciiRuleCount := 0
+		total := 0
+		for _, r := range trimmed {
+			if unicode.IsSpace(r) {
+				continue
+			}
+			total++
+			switch r {
+			case '─', '━', '═', '│', '╭', '╰', '╮', '╯', '·':
+				boxCount++
+			case '-', '_', '=':
+				asciiRuleCount++
+			}
 		}
-		total++
-		if r == '─' || r == '━' || r == '═' || r == '-' || r == '_' || r == '·' || r == '│' || r == '╭' || r == '╰' || r == '╮' || r == '╯' {
-			ruleCount++
+		if total > 0 && boxCount*100/total >= 60 {
+			return true
 		}
-	}
-	if total > 0 && ruleCount*100/total >= 60 {
-		return true
+		if total >= 4 && asciiRuleCount == total {
+			return true
+		}
 	}
 
 	low := strings.ToLower(trimmed)
@@ -211,25 +221,50 @@ func TailPreview(screenText string, maxLines int) []string {
 
 // CleanTranscript strips ANSI codes and removes static TUI footer/border chrome lines,
 // returning readable Markdown/LaTeX-friendly text for reader views and logs.
+// Lines inside display math blocks ($$...$$ or \[...\]) are never stripped.
 func CleanTranscript(screenText string) string {
 	clean := StripANSI(screenText)
 	raw := strings.Split(strings.ReplaceAll(clean, "\r\n", "\n"), "\n")
 	out := make([]string, 0, len(raw))
 	blankRun := 0
+	inDollarDisplay := false
+	inBracketDisplay := false
+
 	for _, line := range raw {
 		trimmed := strings.TrimSpace(line)
+		inMath := inDollarDisplay || inBracketDisplay
+
 		if trimmed == "" {
+			if inMath {
+				continue
+			}
 			blankRun++
 			if blankRun <= 2 {
 				out = append(out, "")
 			}
 			continue
 		}
-		if isTUIChromeLine(trimmed) {
+
+		// Update math block state before deciding chrome filtering.
+		dollarCount := strings.Count(trimmed, "$$")
+		opensBracket := strings.Contains(trimmed, `\[`)
+		closesBracket := strings.Contains(trimmed, `\]`)
+
+		if !inMath && dollarCount == 0 && !opensBracket && isTUIChromeLine(trimmed) {
 			continue
 		}
+
 		blankRun = 0
 		out = append(out, strings.TrimRight(line, " \t"))
+
+		if dollarCount%2 == 1 {
+			inDollarDisplay = !inDollarDisplay
+		}
+		if opensBracket && !closesBracket {
+			inBracketDisplay = true
+		} else if closesBracket {
+			inBracketDisplay = false
+		}
 	}
 	return strings.TrimSpace(strings.Join(out, "\n"))
 }

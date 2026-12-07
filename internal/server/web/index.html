@@ -199,6 +199,9 @@
       border-left: 3px solid var(--accent); background: var(--bg-active);
       padding: 8px 12px; border-radius: 6px; margin: 10px 0;
     }
+    .katex-display-wrap {
+      overflow-x: auto; overflow-y: hidden; margin: 10px 0; padding: 4px 0;
+    }
 
     .empty-state {
       position: absolute; inset: 0; display: flex; flex-direction: column;
@@ -547,7 +550,7 @@
 <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-webgl@0.18.0/lib/addon-webgl.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="/reader.js"></script>
 <script>
 (() => {
   function makePane(idx) {
@@ -1165,60 +1168,20 @@
     };
   }
 
-  // KaTeX + Markdown + Inline Graphics Reader
+  // KaTeX + Markdown + Inline Graphics Reader (protects multi-line/wrapped LaTeX before marked!)
   async function refreshReader() {
     const id = selectedId();
     const body = $('readerBody');
     if (!id) { body.innerHTML = '<p style="color:var(--muted);">Select a session.</p>'; return; }
     try {
       const res = await api(`/api/sessions/${encodeURIComponent(id)}/screen?lines=400&clean=1`);
-      let raw = res.text || '';
-
-      // Process :cac: directives before Markdown rendering
-      const directives = [];
-      raw = raw.replace(/^:cac:img\s+(\/\S+)$/gm, (_, p) => {
-        const idx = directives.length;
-        directives.push(`<img class="cac-inline-img" src="/api/file?path=${encodeURIComponent(p)}${tokenQuery('&')}" alt="${escHTML(p)}" title="${escHTML(p)}" onclick="window.open(this.src,'_blank')" />`);
-        return `@@CAC_DIR_${idx}@@`;
-      });
-      raw = raw.replace(/^:cac:note\s+(.+)$/gm, (_, txt) => {
-        const idx = directives.length;
-        directives.push(`<div class="cac-callout">${escHTML(txt)}</div>`);
-        return `@@CAC_DIR_${idx}@@`;
-      });
-
-      // Also surface standalone absolute image paths mentioned in output as inline previews at bottom
-      const imgPaths = [...new Set((raw.match(/\/(?:home|tmp|var)\/[^\s"'<>)\]]+\.(?:png|jpg|jpeg|webp|gif|svg)/gi) || []))];
-
-      let html = (typeof window.marked !== 'undefined')
-        ? window.marked.parse(raw, { gfm: true, breaks: true })
+      const raw = res.text || '';
+      const html = (typeof window.cacRenderReader === 'function')
+        ? window.cacRenderReader(raw, { katex: window.katex, marked: window.marked, tokenQuery: tokenQuery('&') })
         : `<pre>${escHTML(raw)}</pre>`;
-
-      directives.forEach((snippet, i) => { html = html.replace(`@@CAC_DIR_${i}@@`, snippet); });
-
-      if (imgPaths.length > 0) {
-        html += `<hr style="border-color:var(--border);margin:16px 0;" /><div style="font-size:11px;color:var(--muted);margin-bottom:6px;">Detected images in output:</div>`;
-        html += imgPaths.map((p) =>
-          `<div style="margin-bottom:10px;"><div style="font-family:var(--mono);font-size:11px;color:var(--muted);">${escHTML(p)}</div><img class="cac-inline-img" src="/api/file?path=${encodeURIComponent(p)}${tokenQuery('&')}" onclick="window.open(this.src,'_blank')" /></div>`
-        ).join('');
-      }
 
       const atBottom = (body.scrollHeight - body.scrollTop - body.clientHeight) < 60;
       body.innerHTML = html;
-
-      if (typeof window.renderMathInElement !== 'undefined') {
-        try {
-          window.renderMathInElement(body, {
-            delimiters: [
-              { left: '$$', right: '$$', display: true },
-              { left: '\\[', right: '\\]', display: true },
-              { left: '$', right: '$', display: false },
-              { left: '\\(', right: '\\)', display: false },
-            ],
-            throwOnError: false,
-          });
-        } catch {}
-      }
       if (atBottom) body.scrollTop = body.scrollHeight;
     } catch (err) {
       body.innerHTML = `<p style="color:var(--exited);">${escHTML(err.message)}</p>`;
