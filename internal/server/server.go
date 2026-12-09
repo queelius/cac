@@ -36,34 +36,63 @@ type Server struct {
 	Client *tmux.Client
 	mux    *http.ServeMux
 
-	snapMu      sync.Mutex
+	refreshMu   sync.Mutex
+	snapMu      sync.RWMutex
 	snapAt      time.Time
 	snapPayload string
+	snapSig     string // payload signature excluding ticking idle_seconds so idle SSE pushes 0 bytes
 }
 
-func (s *Server) snapshotJSON(ctx context.Context) string {
-	s.snapMu.Lock()
+func (s *Server) snapshotJSON(ctx context.Context) (payload string, sig string) {
+	s.snapMu.RLock()
 	if s.snapPayload != "" && time.Since(s.snapAt) < 2500*time.Millisecond {
-		p := s.snapPayload
-		s.snapMu.Unlock()
-		return p
+		p, sg := s.snapPayload, s.snapSig
+		s.snapMu.RUnlock()
+		return p, sg
 	}
-	s.snapMu.Unlock()
+	s.snapMu.RUnlock()
+
+	// Serialize concurrent refreshes so N browser tabs trigger at most 1 tmux poll.
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+
+	s.snapMu.RLock()
+	if s.snapPayload != "" && time.Since(s.snapAt) < 2500*time.Millisecond {
+		p, sg := s.snapPayload, s.snapSig
+		s.snapMu.RUnlock()
+		return p, sg
+	}
+	s.snapMu.RUnlock()
 
 	sessions, hostErrs := s.Client.ListAllHosts(ctx, true)
+	nonNilS := nonNilSessions(sessions)
+	nonNilE := nonNilHostErrors(hostErrs)
 	raw, err := json.Marshal(map[string]any{
-		"sessions":    nonNilSessions(sessions),
-		"host_errors": nonNilHostErrors(hostErrs),
+		"sessions":    nonNilS,
+		"host_errors": nonNilE,
 	})
 	if err != nil {
-		return ""
+		return "", ""
 	}
-	p := string(raw)
+
+	// Build stable signature ignoring volatile idle_seconds so idle sessions don't spam SSE.
+	sigSessions := make([]tmux.Session, len(nonNilS))
+	copy(sigSessions, nonNilS)
+	for i := range sigSessions {
+		sigSessions[i].IdleSeconds = 0
+	}
+	sigRaw, _ := json.Marshal(map[string]any{
+		"sessions":    sigSessions,
+		"host_errors": nonNilE,
+	})
+
+	p, sg := string(raw), string(sigRaw)
 	s.snapMu.Lock()
 	s.snapPayload = p
+	s.snapSig = sg
 	s.snapAt = time.Now()
 	s.snapMu.Unlock()
-	return p
+	return p, sg
 }
 
 func New(cfg *config.Config, client *tmux.Client) *Server {
@@ -198,6 +227,15 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if hostFilter == "" && includeScreen {
+		if payload, _ := s.snapshotJSON(r.Context()); payload != "" {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(payload))
+			return
+		}
+	}
+
 	sessions, hostErrs := s.Client.ListAllHosts(r.Context(), includeScreen)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"sessions":    nonNilSessions(sessions),
@@ -257,6 +295,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.invalidateSnapshot()
 	writeJSON(w, http.StatusCreated, map[string]any{"session": sess})
 }
 
@@ -398,6 +437,7 @@ func (s *Server) handleRestart(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	s.invalidateSnapshot()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": ref.String()})
 }
 
@@ -415,6 +455,7 @@ func (s *Server) handleRename(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	s.invalidateSnapshot()
 	writeJSON(w, http.StatusOK, map[string]any{"session": sess})
 }
 
@@ -431,6 +472,7 @@ func (s *Server) handlePin(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	s.invalidateSnapshot()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": ref.String(), "pinned": req.Pinned})
 }
 
@@ -447,6 +489,7 @@ func (s *Server) handleNote(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	s.invalidateSnapshot()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": ref.String(), "note": strings.TrimSpace(req.Note)})
 }
 
@@ -477,6 +520,7 @@ func (s *Server) handleTags(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	s.invalidateSnapshot()
 	if out == nil {
 		out = []string{}
 	}
@@ -496,6 +540,7 @@ func (s *Server) handleProject(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	s.invalidateSnapshot()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": ref.String(), "project": strings.TrimSpace(req.Project)})
 }
 
@@ -517,6 +562,7 @@ func (s *Server) handleSetStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	s.invalidateSnapshot()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": ref.String(), "status": st})
 }
 
@@ -526,6 +572,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, err.Error())
 		return
 	}
+	s.invalidateSnapshot()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": ref.String()})
 }
 
@@ -760,21 +807,21 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	sendSnapshot := func(lastPayload string) string {
-		str := s.snapshotJSON(r.Context())
-		if str == "" {
-			return lastPayload
+	sendSnapshot := func(lastSig string) string {
+		payload, sig := s.snapshotJSON(r.Context())
+		if payload == "" {
+			return lastSig
 		}
-		if str != lastPayload {
-			_, _ = fmt.Fprintf(w, "event: sessions\ndata: %s\n\n", str)
+		if sig != lastSig {
+			_, _ = fmt.Fprintf(w, "event: sessions\ndata: %s\n\n", payload)
 			flusher.Flush()
 		}
-		return str
+		return sig
 	}
 
 	last := sendSnapshot("")
 	pollTick := time.NewTicker(3 * time.Second)
-	keepaliveTick := time.NewTicker(15 * time.Second)
+	keepaliveTick := time.NewTicker(30 * time.Second)
 	defer pollTick.Stop()
 	defer keepaliveTick.Stop()
 

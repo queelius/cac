@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Entry holds persistent organization metadata for a directory or session.
@@ -20,6 +21,7 @@ type Entry struct {
 type Store struct {
 	mu        sync.Mutex
 	path      string
+	modTime   time.Time
 	ByDir     map[string]Entry `json:"by_dir"`
 	BySession map[string]Entry `json:"by_session"`
 }
@@ -51,11 +53,18 @@ func Open(path string) *Store {
 }
 
 func (s *Store) reloadLocked() error {
-	raw, err := os.ReadFile(s.path)
+	fi, err := os.Stat(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
+		return err
+	}
+	if !s.modTime.IsZero() && fi.ModTime().Equal(s.modTime) {
+		return nil
+	}
+	raw, err := os.ReadFile(s.path)
+	if err != nil {
 		return err
 	}
 	var disk struct {
@@ -71,6 +80,7 @@ func (s *Store) reloadLocked() error {
 	if disk.BySession != nil {
 		s.BySession = disk.BySession
 	}
+	s.modTime = fi.ModTime()
 	return nil
 }
 
@@ -89,7 +99,13 @@ func (s *Store) saveLocked() error {
 	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	if err := os.Rename(tmp, s.path); err != nil {
+		return err
+	}
+	if fi, err := os.Stat(s.path); err == nil {
+		s.modTime = fi.ModTime()
+	}
+	return nil
 }
 
 // Lookup merges saved project and tags for (sessionID, dir) with tmux-level overrides.

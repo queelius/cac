@@ -19,7 +19,8 @@ import (
 	"github.com/queelius/ntmux/internal/meta"
 )
 
-const fieldSep = "\x1f"
+// Pure 7-bit printable ASCII field separator (tmux 3.4 escapes control chars like \x1f to \037).
+const fieldSep = "||~||"
 
 // SessionRef identifies a tmux session on local or a remote SSH host.
 // Canonical string format: "<name>" for local, "<name>@<host>" for remote.
@@ -393,6 +394,20 @@ func (c *Client) ListSessions(ctx context.Context, host string, includeScreen bo
 	}
 
 	if len(sessions) > 0 {
+		// Prune screenCache entries for sessions that no longer exist on this host.
+		activeKeys := make(map[string]bool, len(sessions))
+		for i := range sessions {
+			activeKeys[host+"\x00"+sessions[i].Name] = true
+		}
+		c.screenMu.Lock()
+		prefix := host + "\x00"
+		for k := range c.screenCache {
+			if strings.HasPrefix(k, prefix) && !activeKeys[k] {
+				delete(c.screenCache, k)
+			}
+		}
+		c.screenMu.Unlock()
+
 		var wg sync.WaitGroup
 		sem := make(chan struct{}, 10)
 		for i := range sessions {
@@ -984,22 +999,65 @@ func detectGitInfo(dir string) (branch string, topLevel string) {
 	}
 	gitCacheMu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--abbrev-ref", "HEAD", "--show-toplevel")
-	out, err := cmd.Output()
-	if err == nil {
-		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-		if len(lines) >= 1 {
-			branch = strings.TrimSpace(lines[0])
-		}
-		if len(lines) >= 2 {
-			topLevel = strings.TrimSpace(lines[1])
+	// Fast path: walk up parent directories to read .git/HEAD directly (zero subprocess forks).
+	// Falls back to `git rev-parse` only for git worktrees/submodules where .git is a file.
+	if b, root, ok := detectGitInfoFast(dir); ok {
+		branch, topLevel = b, root
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--abbrev-ref", "HEAD", "--show-toplevel")
+		out, err := cmd.Output()
+		if err == nil {
+			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+			if len(lines) >= 1 {
+				branch = strings.TrimSpace(lines[0])
+			}
+			if len(lines) >= 2 {
+				topLevel = strings.TrimSpace(lines[1])
+			}
 		}
 	}
 
 	gitCacheMu.Lock()
+	if len(gitCache) > 256 {
+		gitCache = map[string]gitCacheEntry{}
+	}
 	gitCache[dir] = gitCacheEntry{branch: branch, topLevel: topLevel, at: time.Now()}
 	gitCacheMu.Unlock()
 	return branch, topLevel
+}
+
+func detectGitInfoFast(dir string) (branch string, topLevel string, handled bool) {
+	cur := filepath.Clean(dir)
+	for {
+		dotGit := filepath.Join(cur, ".git")
+		fi, err := os.Stat(dotGit)
+		if err == nil {
+			if !fi.IsDir() {
+				// Worktree or submodule (.git file) -> let git rev-parse handle it.
+				return "", "", false
+			}
+			raw, err := os.ReadFile(filepath.Join(dotGit, "HEAD"))
+			if err != nil {
+				return "", cur, true
+			}
+			head := strings.TrimSpace(string(raw))
+			if strings.HasPrefix(head, "ref: refs/heads/") {
+				return strings.TrimPrefix(head, "ref: refs/heads/"), cur, true
+			}
+			if strings.HasPrefix(head, "ref: ") {
+				return filepath.Base(strings.TrimPrefix(head, "ref: ")), cur, true
+			}
+			if len(head) >= 7 {
+				return head[:7], cur, true
+			}
+			return "HEAD", cur, true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", "", true
+		}
+		cur = parent
+	}
 }

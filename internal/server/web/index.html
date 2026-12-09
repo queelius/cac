@@ -1314,7 +1314,7 @@
     if (open) {
       refreshReader();
       state.readerTimer = setInterval(() => {
-        if ($('readerAuto').checked && state.readerOpen) refreshReader();
+        if (!document.hidden && $('readerAuto').checked && state.readerOpen) refreshReader();
       }, 3000);
     }
     setTimeout(() => refitAllPanes(true), 80);
@@ -1463,7 +1463,7 @@
     clearInterval(state.gridTimer);
     if (v === 'grid') {
       renderGrid();
-      state.gridTimer = setInterval(renderGrid, 2500);
+      state.gridTimer = setInterval(() => { if (!document.hidden) renderGrid(); }, 3000);
     } else if (v === 'dash') {
       renderDashboard();
     } else {
@@ -1852,6 +1852,12 @@
     }
   });
   window.addEventListener('resize', () => refitAllPanes(false));
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      if (state.view === 'grid') renderGrid();
+      if (state.readerOpen && $('readerAuto').checked) refreshReader();
+    }
+  });
 
   $('paletteModal').addEventListener('click', (e) => { if (e.target === $('paletteModal')) closePalette(); });
   $('paletteInput').addEventListener('input', () => { state.paletteIdx = 0; renderPalette(); });
