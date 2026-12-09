@@ -345,7 +345,7 @@ func TestSecurityHardening(t *testing.T) {
 	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("GET /api/health failed: %v %v", resp, err)
 	}
-	if resp.Header.Get("X-Frame-Options") != "DENY" || resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+	if resp.Header.Get("X-Frame-Options") != "SAMEORIGIN" || resp.Header.Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("missing security headers: %+v", resp.Header)
 	}
 	var h map[string]any
@@ -397,6 +397,31 @@ func TestSecurityHardening(t *testing.T) {
 		t.Fatalf("expected sandbox CSP header on SVG, got %q", svgRes.Header.Get("Content-Security-Policy"))
 	}
 	svgRes.Body.Close()
+
+	// 4b. /api/files lists workspace PDFs & Markdown, and /api/file serves PDF inline.
+	wsDir := t.TempDir()
+	pdfPath := wsDir + "/paper.pdf"
+	_ = os.WriteFile(pdfPath, []byte("%PDF-1.4\n"), 0o644)
+	_ = os.WriteFile(wsDir+"/notes.md", []byte("# Hello\n$$x^2$$"), 0o644)
+	reqList, _ := http.NewRequest("GET", ts.URL+"/api/files?dir="+wsDir, nil)
+	reqList.Header.Set("Authorization", "Bearer "+tok)
+	listRes, err := http.DefaultClient.Do(reqList)
+	if err != nil || listRes.StatusCode != 200 {
+		t.Fatalf("GET /api/files failed: %v %v", listRes, err)
+	}
+	var listOut map[string]any
+	_ = json.NewDecoder(listRes.Body).Decode(&listOut)
+	listRes.Body.Close()
+	if files, ok := listOut["files"].([]any); !ok || len(files) != 2 {
+		t.Fatalf("expected 2 workspace preview files, got %+v", listOut)
+	}
+	reqPDF, _ := http.NewRequest("GET", ts.URL+"/api/file?path="+pdfPath, nil)
+	reqPDF.Header.Set("Authorization", "Bearer "+tok)
+	pdfRes, err := http.DefaultClient.Do(reqPDF)
+	if err != nil || pdfRes.StatusCode != 200 || !strings.Contains(pdfRes.Header.Get("Content-Type"), "application/pdf") {
+		t.Fatalf("GET /api/file pdf failed: resp=%v err=%v", pdfRes, err)
+	}
+	pdfRes.Body.Close()
 
 	// 5. Brute-force rate limiter returns 429 after 10 failed login attempts.
 	for i := 0; i < 10; i++ {

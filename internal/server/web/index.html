@@ -195,9 +195,9 @@
     .panes-container.split-active .split-divider { display: block; }
     .split-divider:hover, .split-divider.dragging { background: var(--accent); }
 
-    /* KaTeX + Markdown + Inline Graphics Reader Drawer */
+    /* Workspace Preview Drawer (PDF / Markdown+KaTeX / Images / TeX) */
     .reader-drawer {
-      width: 44%; min-width: 300px; max-width: 65%; display: none; flex-direction: column;
+      width: 46%; min-width: 320px; max-width: 72%; display: none; flex-direction: column;
       background: var(--bg-panel); border-left: 1px solid var(--border); min-height: 0;
     }
     .reader-drawer.open { display: flex; }
@@ -205,10 +205,13 @@
       padding: 6px 10px; border-bottom: 1px solid var(--border);
       display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600;
     }
+    .reader-head select { flex: 1; min-width: 0; font-family: var(--mono); font-size: 11.5px; }
     .reader-body {
       flex: 1; overflow-y: auto; padding: 14px 18px; line-height: 1.6;
-      background: var(--bg); color: var(--text); font-size: 13.5px;
+      background: var(--bg); color: var(--text); font-size: 13.5px; position: relative;
     }
+    .reader-body.pdf-mode { padding: 0; overflow: hidden; }
+    .reader-pdf-frame { width: 100%; height: 100%; border: none; display: block; background: #2a2a2a; }
     .reader-body pre {
       background: var(--bg-panel); border: 1px solid var(--border); border-radius: 6px;
       padding: 10px; overflow-x: auto; font-family: var(--mono); font-size: 12px;
@@ -430,7 +433,7 @@
           <button id="btnNewWin" title="New native tmux window (Ctrl-b c)">+Win</button>
           <button id="btnSplitH" title="Split tmux pane side-by-side (Ctrl-b %)">Pane ⬌</button>
           <button id="btnSplitV" title="Split tmux pane top/bottom (Ctrl-b &quot;)">Pane ⬍</button>
-          <button id="btnReader" title="Toggle KaTeX Math & Graphics Reader (Alt+Shift+M)">∑ Render</button>
+          <button id="btnReader" title="Workspace PDF / Markdown / Image Preview (Alt+Shift+M)">Preview</button>
           <button id="btnTags" title="Edit persistent multi-tags">Tags</button>
           <button id="btnProject" title="Set persistent project label">Project</button>
           <button id="btnNote" title="Add or edit session note">Note</button>
@@ -473,16 +476,16 @@
             </div>
           </div>
 
-          <!-- KaTeX + Markdown + Inline Graphics Reader -->
+          <!-- Workspace Preview Drawer (PDF / Markdown+KaTeX / Images / TeX) -->
           <div class="reader-drawer" id="readerDrawer">
             <div class="reader-head">
-              <span>∑ Reader (KaTeX + Markdown + Images)</span>
-              <div class="spacer"></div>
-              <label style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:4px;cursor:pointer;">
+              <select id="previewFileSelect" title="Select .pdf, .md, .tex, or image from session workspace"></select>
+              <a id="btnPreviewPopout" target="_blank" rel="noopener" style="color:var(--muted);text-decoration:none;padding:3px 6px;border:1px solid var(--border);border-radius:6px;font-size:11px;display:none;" title="Open file in new tab">↗</a>
+              <label style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap;">
                 <input type="checkbox" id="readerAuto" checked /> Auto
               </label>
-              <button id="btnReaderRefresh" title="Refresh rendered view">↻</button>
-              <button id="btnReaderClose" title="Close reader (Alt+Shift+M)">✕</button>
+              <button id="btnReaderRefresh" title="Refresh preview">↻</button>
+              <button id="btnReaderClose" title="Close preview (Alt+Shift+M)">✕</button>
             </div>
             <div class="reader-body" id="readerBody"></div>
           </div>
@@ -622,6 +625,10 @@
     composerCollapsed: localStorage.getItem('cac_composer_collapsed') === '1',
     readerOpen: false,
     readerTimer: null,
+    previewFiles: [],
+    previewPath: '',
+    previewMtime: 0,
+    previewCwd: '',
     authRequired: false,
     presets: {},
     hosts: ['local'],
@@ -1450,21 +1457,121 @@
     };
   }
 
-  // KaTeX + Markdown + Inline Graphics Reader (protects multi-line/wrapped LaTeX before marked!)
-  async function refreshReader() {
-    const id = selectedId();
-    const body = $('readerBody');
-    if (!id) { body.innerHTML = '<p style="color:var(--muted);">Select a session.</p>'; return; }
+  // Workspace File Preview Drawer: native vector .pdf (auto-reloads on pdflatex rebuild!),
+  // clean .md with KaTeX math, zoomable images, .tex source, and optional terminal capture fallback.
+  async function loadPreviewFileList(forceSelect = false) {
+    const s = state.sessions.find((x) => x.id === selectedId());
+    const sel = $('previewFileSelect');
+    if (!s || !s.cwd || s.host !== 'local') {
+      state.previewFiles = [];
+      sel.innerHTML = `<option value="__screen__">Terminal capture (fallback)</option>`;
+      state.previewPath = '__screen__';
+      return;
+    }
+    const cwdChanged = state.previewCwd !== s.cwd;
+    state.previewCwd = s.cwd;
     try {
-      const res = await api(`/api/sessions/${encodeURIComponent(id)}/screen?lines=400&clean=1`);
-      const raw = res.text || '';
-      const html = (typeof window.cacRenderReader === 'function')
-        ? window.cacRenderReader(raw, { katex: window.katex, marked: window.marked })
-        : `<pre>${escHTML(raw)}</pre>`;
+      const res = await api(`/api/files?dir=${encodeURIComponent(s.cwd)}`);
+      state.previewFiles = res.files || [];
+    } catch {
+      state.previewFiles = [];
+    }
 
-      const atBottom = (body.scrollHeight - body.scrollTop - body.clientHeight) < 60;
-      body.innerHTML = html;
-      if (atBottom) body.scrollTop = body.scrollHeight;
+    const badge = (ext) => {
+      if (ext === '.pdf') return '[PDF] ';
+      if (ext === '.md' || ext === '.markdown') return '[MD] ';
+      if (ext === '.tex') return '[TEX] ';
+      return '[IMG] ';
+    };
+    const opts = state.previewFiles.map((f) =>
+      `<option value="${escHTML(f.path)}">${escHTML(badge(f.ext) + f.rel)}</option>`
+    );
+    opts.push(`<option value="__screen__">─── Terminal capture (fallback) ───</option>`);
+    const html = opts.join('');
+    if (sel.innerHTML !== html) sel.innerHTML = html;
+
+    const stillExists = state.previewFiles.some((f) => f.path === state.previewPath);
+    if (forceSelect || cwdChanged || (!stillExists && state.previewPath !== '__screen__')) {
+      // Prefer the most recently modified PDF first, then most recent MD/file, else terminal fallback.
+      const pdf = state.previewFiles.find((f) => f.ext === '.pdf');
+      const md = state.previewFiles.find((f) => f.ext === '.md' || f.ext === '.markdown');
+      state.previewPath = (pdf && pdf.path) || (md && md.path) || (state.previewFiles[0] && state.previewFiles[0].path) || '__screen__';
+      state.previewMtime = 0;
+    }
+    sel.value = state.previewPath;
+  }
+
+  async function refreshReader(force = false) {
+    const body = $('readerBody');
+    const pop = $('btnPreviewPopout');
+    await loadPreviewFileList(false);
+
+    const target = state.previewPath || '__screen__';
+    if (target === '__screen__') {
+      body.classList.remove('pdf-mode');
+      pop.style.display = 'none';
+      const id = selectedId();
+      if (!id) { body.innerHTML = '<p style="color:var(--muted);">Select a session.</p>'; return; }
+      try {
+        const res = await api(`/api/sessions/${encodeURIComponent(id)}/screen?lines=400&clean=1`);
+        const raw = res.text || '';
+        const html = (typeof window.cacRenderReader === 'function')
+          ? window.cacRenderReader(raw, { katex: window.katex, marked: window.marked })
+          : `<pre>${escHTML(raw)}</pre>`;
+        const atBottom = (body.scrollHeight - body.scrollTop - body.clientHeight) < 60;
+        body.innerHTML = html;
+        if (atBottom) body.scrollTop = body.scrollHeight;
+      } catch (err) {
+        body.innerHTML = `<p style="color:var(--exited);">${escHTML(err.message)}</p>`;
+      }
+      return;
+    }
+
+    const meta = state.previewFiles.find((f) => f.path === target);
+    const mtime = meta ? meta.mtime : Date.now();
+    if (!force && mtime === state.previewMtime && body.dataset.renderedPath === target) {
+      return; // File unchanged — skip reload so PDF scroll position stays rock-solid!
+    }
+    state.previewMtime = mtime;
+    body.dataset.renderedPath = target;
+
+    const ext = (meta && meta.ext) || ('.' + target.split('.').pop().toLowerCase());
+    const fileURL = `/api/file?path=${encodeURIComponent(target)}&v=${mtime}`;
+    pop.href = fileURL;
+    pop.style.display = 'inline-block';
+
+    if (ext === '.pdf') {
+      body.classList.add('pdf-mode');
+      body.innerHTML = `<iframe class="reader-pdf-frame" src="${escHTML(fileURL)}#view=FitH"></iframe>`;
+      return;
+    }
+
+    body.classList.remove('pdf-mode');
+    if (['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg'].includes(ext)) {
+      body.innerHTML = `<div style="text-align:center;"><img class="cac-inline-img" style="margin:0 auto;" src="${escHTML(fileURL)}" onclick="window.open(this.src,'_blank')" /></div>`;
+      return;
+    }
+
+    try {
+      const res = await fetch(fileURL, { credentials: 'same-origin' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const txt = await res.text();
+      if (ext === '.md' || ext === '.markdown') {
+        body.innerHTML = (typeof window.cacRenderReader === 'function')
+          ? window.cacRenderReader(txt, { katex: window.katex, marked: window.marked })
+          : `<pre>${escHTML(txt)}</pre>`;
+      } else if (ext === '.tex') {
+        const pdfSibling = target.replace(/\.tex$/i, '.pdf');
+        const hasPDF = state.previewFiles.some((f) => f.path === pdfSibling);
+        const bar = hasPDF
+          ? `<div style="margin-bottom:10px;"><button id="btnOpenSiblingPDF" class="primary">Open compiled ${escHTML(pdfSibling.split('/').pop())}</button></div>`
+          : `<div style="margin-bottom:10px;color:var(--muted);font-size:12px;">Compile in tmux (e.g. <code>pdflatex</code> / <code>latexmk -pdf</code>) and the PDF will appear here automatically.</div>`;
+        body.innerHTML = bar + `<pre>${escHTML(txt)}</pre>`;
+        const btn = $('btnOpenSiblingPDF');
+        if (btn) btn.addEventListener('click', () => { state.previewPath = pdfSibling; $('previewFileSelect').value = pdfSibling; refreshReader(true); });
+      } else {
+        body.innerHTML = `<pre>${escHTML(txt)}</pre>`;
+      }
     } catch (err) {
       body.innerHTML = `<p style="color:var(--exited);">${escHTML(err.message)}</p>`;
     }
@@ -1476,9 +1583,9 @@
     $('btnReader').classList.toggle('active-tab', open);
     clearInterval(state.readerTimer);
     if (open) {
-      refreshReader();
+      refreshReader(true);
       state.readerTimer = setInterval(() => {
-        if (!document.hidden && $('readerAuto').checked && state.readerOpen) refreshReader();
+        if (!document.hidden && $('readerAuto').checked && state.readerOpen) refreshReader(false);
       }, 3000);
     }
     setTimeout(() => refitAllPanes(true), 80);
@@ -1972,7 +2079,12 @@
   $('btnRefresh').addEventListener('click', refreshSessions);
   $('btnReader').addEventListener('click', () => setReaderOpen(!state.readerOpen));
   $('btnReaderClose').addEventListener('click', () => setReaderOpen(false));
-  $('btnReaderRefresh').addEventListener('click', refreshReader);
+  $('btnReaderRefresh').addEventListener('click', () => refreshReader(true));
+  $('previewFileSelect').addEventListener('change', (e) => {
+    state.previewPath = e.target.value;
+    state.previewMtime = 0;
+    refreshReader(true);
+  });
 
   $('groupSelect').value = state.groupBy;
   $('groupSelect').addEventListener('change', () => {

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -153,6 +154,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("DELETE /api/sessions/{id}/panes/{pane}", s.withAuth(s.handleKillPane))
 
 	s.mux.HandleFunc("POST /api/upload", s.withAuth(s.handleUpload))
+	s.mux.HandleFunc("GET /api/files", s.withAuth(s.handleListFiles))
 	s.mux.HandleFunc("GET /api/file", s.withAuth(s.handleServeImageFile))
 
 	// Streaming & interactive PTY
@@ -813,36 +815,120 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type workspaceFile struct {
+	Path  string `json:"path"`
+	Rel   string `json:"rel"`
+	Ext   string `json:"ext"`
+	Size  int64  `json:"size"`
+	Mtime int64  `json:"mtime"`
+}
+
+func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
+	dir := strings.TrimSpace(r.URL.Query().Get("dir"))
+	if dir == "" || !filepath.IsAbs(dir) {
+		writeJSONError(w, http.StatusBadRequest, "absolute dir path required")
+		return
+	}
+	resolved, err := filepath.EvalSymlinks(filepath.Clean(dir))
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "directory not found")
+		return
+	}
+	if !isWithinAllowedRoots(resolved) {
+		writeJSONError(w, http.StatusForbidden, "directory outside allowed roots ($HOME, /tmp)")
+		return
+	}
+
+	skipDirs := map[string]bool{
+		".git": true, "node_modules": true, ".venv": true, "venv": true,
+		"target": true, "__pycache__": true, ".lake": true, ".cache": true,
+	}
+	var files []workspaceFile
+	_ = filepath.WalkDir(resolved, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if p != resolved {
+				if skipDirs[d.Name()] || strings.HasPrefix(d.Name(), ".") {
+					return filepath.SkipDir
+				}
+				rel, _ := filepath.Rel(resolved, p)
+				if strings.Count(rel, string(os.PathSeparator)) >= 3 {
+					return filepath.SkipDir
+				}
+			}
+			return nil
+		}
+		ext := strings.ToLower(filepath.Ext(d.Name()))
+		if !isAllowedPreviewExt(ext) {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		rel, _ := filepath.Rel(resolved, p)
+		files = append(files, workspaceFile{
+			Path:  p,
+			Rel:   rel,
+			Ext:   ext,
+			Size:  fi.Size(),
+			Mtime: fi.ModTime().Unix(),
+		})
+		if len(files) >= 200 {
+			return filepath.SkipAll
+		}
+		return nil
+	})
+
+	sort.Slice(files, func(i, j int) bool {
+		if files[i].Mtime != files[j].Mtime {
+			return files[i].Mtime > files[j].Mtime
+		}
+		return files[i].Rel < files[j].Rel
+	})
+	if files == nil {
+		files = []workspaceFile{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"dir": resolved, "files": files})
+}
+
 func (s *Server) handleServeImageFile(w http.ResponseWriter, r *http.Request) {
 	p := strings.TrimSpace(r.URL.Query().Get("path"))
 	if p == "" || !filepath.IsAbs(p) {
-		writeJSONError(w, http.StatusBadRequest, "absolute image path required")
+		writeJSONError(w, http.StatusBadRequest, "absolute file path required")
 		return
 	}
 	clean := filepath.Clean(p)
 	ext := strings.ToLower(filepath.Ext(clean))
-	if !isAllowedImageExt(ext) {
-		writeJSONError(w, http.StatusForbidden, "only image files (.png, .jpg, .jpeg, .gif, .webp, .svg) are served")
+	if !isAllowedPreviewExt(ext) {
+		writeJSONError(w, http.StatusForbidden, "unsupported preview file extension")
 		return
 	}
-	// Resolve symlinks and restrict served images to user home or system temp directory.
+	// Resolve symlinks and restrict served files to user home or system temp directory.
 	resolved, err := filepath.EvalSymlinks(clean)
 	if err != nil {
-		writeJSONError(w, http.StatusNotFound, "image not found")
+		writeJSONError(w, http.StatusNotFound, "file not found")
 		return
 	}
 	if !isWithinAllowedRoots(resolved) {
-		writeJSONError(w, http.StatusForbidden, "image path outside allowed directories ($HOME, /tmp)")
+		writeJSONError(w, http.StatusForbidden, "file path outside allowed directories ($HOME, /tmp)")
 		return
 	}
 	fi, err := os.Stat(resolved)
 	if err != nil || fi.IsDir() {
-		writeJSONError(w, http.StatusNotFound, "image not found")
+		writeJSONError(w, http.StatusNotFound, "file not found")
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	// Prevent inline SVG scripts from executing in the ntmux origin.
 	if ext == ".svg" {
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+	}
+	if ext == ".pdf" {
+		w.Header().Set("Content-Type", "application/pdf")
+		w.Header().Set("Content-Disposition", "inline")
 	}
 	http.ServeFile(w, r, resolved)
 }
@@ -867,6 +953,18 @@ func isWithinAllowedRoots(resolvedPath string) bool {
 func isAllowedImageExt(ext string) bool {
 	switch ext {
 	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAllowedPreviewExt(ext string) bool {
+	if isAllowedImageExt(ext) {
+		return true
+	}
+	switch ext {
+	case ".pdf", ".md", ".markdown", ".tex", ".txt":
 		return true
 	default:
 		return false
