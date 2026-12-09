@@ -1163,6 +1163,41 @@
     if (state.view === 'split') scheduleRefitPane(state.panes[1], immediate);
   }
 
+  async function pasteIntoPane(pane) {
+    if (!pane.ws || pane.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.read) {
+        const items = await navigator.clipboard.read();
+        for (const item of items) {
+          const imgType = item.types.find((t) => t.startsWith('image/'));
+          if (imgType) {
+            const blob = await item.getType(imgType);
+            const ext = imgType.split('/')[1] || 'png';
+            const fd = new FormData();
+            fd.append('file', blob, `paste.${ext}`);
+            const res = await fetch('/api/upload', { method: 'POST', credentials: 'same-origin', body: fd });
+            const data = await res.json();
+            if (res.ok && data.path) {
+              pane.ws.send(data.path + ' ');
+              showToast(`Pasted image path: ${data.path}`);
+              return;
+            }
+          }
+        }
+      }
+    } catch {}
+    try {
+      const txt = await navigator.clipboard.readText();
+      if (txt) {
+        // Wrap multi-line pastes in bracketed paste so TUI agents don't prematurely submit on newlines!
+        if (txt.includes('\n')) pane.ws.send('\x1b[200~' + txt + '\x1b[201~');
+        else pane.ws.send(txt);
+      }
+    } catch {
+      showToast('Clipboard permission denied — try right-click → Paste');
+    }
+  }
+
   function ensurePaneXterm(pane) {
     if (pane.term || typeof window.Terminal === 'undefined') return !!pane.term;
     const th = currentThemeObj();
@@ -1178,15 +1213,61 @@
     if (fit) term.loadAddon(fit);
     if (window.WebLinksAddon) term.loadAddon(new window.WebLinksAddon.WebLinksAddon());
 
+    // Custom keybindings inside xterm.js:
+    // - Shift+Enter: insert newline (\x1b\r, matching Ghostty) — block keydown/keypress/keyup so Enter doesn't also submit!
+    // - Ctrl+Shift+C: copy active selection to OS clipboard
+    // - Ctrl+Shift+V: paste text (or upload clipboard image!) into terminal
+    // - Alt+K / Alt+M / Alt+Shift+S: pass through to global ntmux shortcuts
     term.attachCustomKeyEventHandler((ev) => {
-      if (ev.type === 'keydown' && ev.key === 'Enter' && ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
-        if (pane.ws && pane.ws.readyState === WebSocket.OPEN) pane.ws.send('\x1b\r');
+      if (ev.key === 'Enter' && ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+        if (ev.type === 'keydown' && pane.ws && pane.ws.readyState === WebSocket.OPEN) {
+          pane.ws.send('\x1b\r');
+        }
         return false;
       }
-      if (ev.type === 'keydown' && ev.altKey && (ev.key.toLowerCase() === 'k' || ev.key.toLowerCase() === 'm' || (ev.shiftKey && ev.key.toLowerCase() === 's'))) {
+      if (ev.ctrlKey && ev.shiftKey && !ev.altKey && !ev.metaKey && ev.key.toLowerCase() === 'c') {
+        if (ev.type === 'keydown') {
+          const sel = term.getSelection();
+          if (sel) {
+            navigator.clipboard.writeText(sel).then(() => showToast('Copied selection')).catch(() => {});
+          }
+        }
+        return false;
+      }
+      if (ev.ctrlKey && ev.shiftKey && !ev.altKey && !ev.metaKey && ev.key.toLowerCase() === 'v') {
+        if (ev.type === 'keydown') {
+          pasteIntoPane(pane);
+        }
+        return false;
+      }
+      if (ev.altKey && (ev.key.toLowerCase() === 'k' || ev.key.toLowerCase() === 'm' || (ev.shiftKey && ev.key.toLowerCase() === 's'))) {
         return false;
       }
       return true;
+    });
+
+    // OSC 52 clipboard handler: when tmux (mouse on) copies text, copy straight to OS clipboard!
+    term.parser.registerOscHandler(52, (data) => {
+      const idx = data.indexOf(';');
+      if (idx === -1) return true;
+      const b64 = data.slice(idx + 1).trim();
+      if (!b64 || b64 === '?') return true;
+      try {
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const text = new TextDecoder('utf-8').decode(bytes);
+        navigator.clipboard.writeText(text).then(() => showToast('Copied')).catch(() => {});
+      } catch {}
+      return true;
+    });
+
+    // Shift+drag selection auto-copy (matching Ghostty's copy-on-select = true)
+    pane.el.addEventListener('mouseup', () => {
+      const sel = term.getSelection();
+      if (sel) {
+        navigator.clipboard.writeText(sel).catch(() => {});
+      }
     });
 
     pane.el.innerHTML = '';
