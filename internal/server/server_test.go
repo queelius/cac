@@ -136,10 +136,35 @@ func TestHTTPAPIAndAuthAndWebSocketPTY(t *testing.T) {
 		t.Fatalf("marker missing from /screen: %q", screenText)
 	}
 
-	// Test SSE /api/events delivers an initial sessions snapshot.
+	// Test SSE /api/events delivers an initial sessions snapshot (using HttpOnly cookie from /api/auth/login!).
+	loginReq, _ := http.NewRequest("POST", ts.URL+"/api/auth/login", strings.NewReader(`{"token":"`+tok+`"}`))
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginRes, err := http.DefaultClient.Do(loginReq)
+	if err != nil || loginRes.StatusCode != 200 {
+		t.Fatalf("POST /api/auth/login failed: %v %v", loginRes, err)
+	}
+	var sessionCookie *http.Cookie
+	for _, c := range loginRes.Cookies() {
+		if c.Name == sessionCookieName {
+			sessionCookie = c
+		}
+	}
+	loginRes.Body.Close()
+	if sessionCookie == nil || !sessionCookie.HttpOnly || sessionCookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("expected HttpOnly SameSite=Strict session cookie, got %+v", sessionCookie)
+	}
+
+	// Verify query-string ?token= is REJECTED (prevents token leakage in URLs/logs).
+	qRes, err := http.Get(ts.URL + "/api/sessions?token=" + tok)
+	if err != nil || qRes.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for query-string ?token=, got %v err=%v", qRes, err)
+	}
+	qRes.Body.Close()
+
 	sseCtx, sseCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer sseCancel()
-	sseReq, _ := http.NewRequestWithContext(sseCtx, "GET", ts.URL+"/api/events?token="+tok, nil)
+	sseReq, _ := http.NewRequestWithContext(sseCtx, "GET", ts.URL+"/api/events", nil)
+	sseReq.AddCookie(sessionCookie)
 	sseRes, err := http.DefaultClient.Do(sseReq)
 	if err != nil || sseRes.StatusCode != 200 {
 		t.Fatalf("SSE connect failed: %v %v", sseRes, err)
@@ -157,9 +182,13 @@ func TestHTTPAPIAndAuthAndWebSocketPTY(t *testing.T) {
 		t.Fatal("did not receive expected SSE sessions event")
 	}
 
-	// Test real WebSocket PTY attach, resize, interactive I/O, and detach preservation!
-	wsURL := strings.Replace(ts.URL, "http://", "ws://", 1) + "/ws/sessions/api-demo?cols=100&rows=30&token=" + tok
-	ws, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	// Test real WebSocket PTY attach with cookie auth, resize, interactive I/O, and detach preservation!
+	wsURL := strings.Replace(ts.URL, "http://", "ws://", 1) + "/ws/sessions/api-demo?cols=100&rows=30"
+	wsHeaders := http.Header{
+		"Cookie": {sessionCookie.Name + "=" + sessionCookie.Value},
+		"Origin": {ts.URL},
+	}
+	ws, _, err := websocket.DefaultDialer.Dial(wsURL, wsHeaders)
 	if err != nil {
 		t.Fatalf("WS dial failed: %v", err)
 	}
@@ -304,6 +333,91 @@ func TestHTTPAPIAndAuthAndWebSocketPTY(t *testing.T) {
 	res, _ = doJSON("DELETE", "/api/sessions/api-renamed", nil)
 	if res.StatusCode != 200 {
 		t.Fatalf("delete failed: %d", res.StatusCode)
+	}
+}
+
+func TestSecurityHardening(t *testing.T) {
+	const tok = "super-secret-256bit-token"
+	ts, client := setupTestServer(t, tok)
+
+	// 1. Security headers present on responses; unauthenticated /api/health hides socket/hosts/version.
+	resp, err := http.Get(ts.URL + "/api/health")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("GET /api/health failed: %v %v", resp, err)
+	}
+	if resp.Header.Get("X-Frame-Options") != "DENY" || resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing security headers: %+v", resp.Header)
+	}
+	var h map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&h)
+	resp.Body.Close()
+	if h["authenticated"] != false || h["socket"] != nil || h["hosts"] != nil {
+		t.Fatalf("unauthenticated /api/health leaked internals: %+v", h)
+	}
+
+	// 2. /llms.txt requires auth when token is configured.
+	lRes, err := http.Get(ts.URL + "/llms.txt")
+	if err != nil || lRes.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated /llms.txt, got %v %v", lRes, err)
+	}
+	lRes.Body.Close()
+
+	// 3. Cross-Site WebSocket Hijacking (CSWSH): mismatched Origin must be rejected (403).
+	if _, err := client.NewSession(context.Background(), tmux.NewOptions{Name: "sec", Cmd: []string{"/bin/sh"}, Cwd: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	wsURL := strings.Replace(ts.URL, "http://", "ws://", 1) + "/ws/sessions/sec"
+	evilHeaders := http.Header{
+		"Authorization": {"Bearer " + tok},
+		"Origin":        {"https://evil.example.com"},
+	}
+	_, wsResp, err := websocket.DefaultDialer.Dial(wsURL, evilHeaders)
+	if err == nil || wsResp == nil || wsResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 CSWSH rejection for cross-origin WS, got resp=%v err=%v", wsResp, err)
+	}
+
+	// 4. /api/file rejects paths outside $HOME and /tmp, rejects non-images, and sandboxes SVG.
+	reqBad, _ := http.NewRequest("GET", ts.URL+"/api/file?path=/etc/passwd", nil)
+	reqBad.Header.Set("Authorization", "Bearer "+tok)
+	badRes, _ := http.DefaultClient.Do(reqBad)
+	if badRes.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on /etc/passwd, got %d", badRes.StatusCode)
+	}
+	badRes.Body.Close()
+
+	svgPath := t.TempDir() + "/plot.svg"
+	_ = os.WriteFile(svgPath, []byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`), 0o644)
+	reqSVG, _ := http.NewRequest("GET", ts.URL+"/api/file?path="+svgPath, nil)
+	reqSVG.Header.Set("Authorization", "Bearer "+tok)
+	svgRes, err := http.DefaultClient.Do(reqSVG)
+	if err != nil || svgRes.StatusCode != 200 {
+		t.Fatalf("GET /api/file svg failed: %v %v", svgRes, err)
+	}
+	if !strings.Contains(svgRes.Header.Get("Content-Security-Policy"), "sandbox") {
+		t.Fatalf("expected sandbox CSP header on SVG, got %q", svgRes.Header.Get("Content-Security-Policy"))
+	}
+	svgRes.Body.Close()
+
+	// 5. Brute-force rate limiter returns 429 after 10 failed login attempts.
+	for i := 0; i < 10; i++ {
+		r, _ := http.Post(ts.URL+"/api/auth/login", "application/json", strings.NewReader(`{"token":"wrong"}`))
+		if r.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401, got %d", i+1, r.StatusCode)
+		}
+		r.Body.Close()
+	}
+	r11, _ := http.Post(ts.URL+"/api/auth/login", "application/json", strings.NewReader(`{"token":"wrong"}`))
+	if r11.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("attempt 11: expected 429 Too Many Requests, got %d", r11.StatusCode)
+	}
+	r11.Body.Close()
+
+	// 6. Loopback detector.
+	if !IsLoopbackListen("127.0.0.1:7682") || !IsLoopbackListen("localhost:7682") || !IsLoopbackListen("[::1]:7682") {
+		t.Fatal("expected loopback addresses to return true")
+	}
+	if IsLoopbackListen("0.0.0.0:7682") || IsLoopbackListen(":7682") || IsLoopbackListen("192.168.0.10:7682") {
+		t.Fatal("expected non-loopback addresses to return false")
 	}
 }
 

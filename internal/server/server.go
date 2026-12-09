@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"crypto/rand"
-	"crypto/subtle"
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
@@ -32,9 +31,11 @@ const Version = "0.1.0"
 
 // Server serves the HTTP/JSON API, SSE event stream, WebSocket PTY bridge, and embedded Web UI.
 type Server struct {
-	Cfg    *config.Config
-	Client *tmux.Client
-	mux    *http.ServeMux
+	Cfg       *config.Config
+	Client    *tmux.Client
+	mux       *http.ServeMux
+	cookieKey []byte
+	limiter   *authLimiter
 
 	refreshMu   sync.Mutex
 	snapMu      sync.RWMutex
@@ -96,25 +97,31 @@ func (s *Server) snapshotJSON(ctx context.Context) (payload string, sig string) 
 }
 
 func New(cfg *config.Config, client *tmux.Client) *Server {
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
 	s := &Server{
-		Cfg:    cfg,
-		Client: client,
-		mux:    http.NewServeMux(),
+		Cfg:       cfg,
+		Client:    client,
+		mux:       http.NewServeMux(),
+		cookieKey: key,
+		limiter:   newAuthLimiter(10, 5*time.Minute),
 	}
 	s.routes()
 	return s
 }
 
 func (s *Server) Handler() http.Handler {
-	return s.mux
+	return s.withSecurityHeaders(s.mux)
 }
 
 func (s *Server) routes() {
-	// Public shell & discovery
+	// Public shell, login, and minimal health check
 	s.mux.HandleFunc("GET /", s.handleIndex)
 	s.mux.HandleFunc("GET /reader.js", s.handleReaderJS)
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
-	s.mux.HandleFunc("GET /llms.txt", s.handleLLMsTxt)
+	s.mux.HandleFunc("POST /api/auth/login", s.handleLogin)
+	s.mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
+	s.mux.HandleFunc("GET /llms.txt", s.withAuth(s.handleLLMsTxt))
 
 	// Structured REST API
 	s.mux.HandleFunc("GET /api/presets", s.withAuth(s.handlePresets))
@@ -154,16 +161,24 @@ func (s *Server) routes() {
 func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.Cfg.Token != "" {
-			tok := ""
-			if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
-				tok = strings.TrimPrefix(auth, "Bearer ")
-			} else if q := r.URL.Query().Get("token"); q != "" {
-				tok = q
-			}
-			if subtle.ConstantTimeCompare([]byte(tok), []byte(s.Cfg.Token)) != 1 {
-				writeJSONError(w, http.StatusUnauthorized, "unauthorized: missing or invalid bearer token")
+			ip := s.clientIP(r)
+			now := time.Now()
+			if blocked, retry := s.limiter.isBlocked(ip, now); blocked {
+				w.Header().Set("Retry-After", fmt.Sprintf("%d", int(retry.Seconds())))
+				writeJSONError(w, http.StatusTooManyRequests, "too many failed auth attempts; try again later")
 				return
 			}
+			if !s.isAuthenticated(r) {
+				if r.Header.Get("Authorization") != "" {
+					s.limiter.recordFail(ip, now)
+				}
+				writeJSONError(w, http.StatusUnauthorized, "unauthorized: login or provide Authorization: Bearer <token>")
+				return
+			}
+		}
+		// Cap non-upload request bodies to 1MB to prevent memory exhaustion.
+		if r.Body != nil && r.URL.Path != "/api/upload" {
+			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		}
 		next(w, r)
 	}
@@ -186,12 +201,22 @@ func (s *Server) handleReaderJS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	// Do not leak internal socket/hosts/version details to unauthenticated scanners when auth is enabled.
+	if s.Cfg.Token != "" && !s.isAuthenticated(r) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":            true,
+			"auth_required": true,
+			"authenticated": false,
+		})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":            true,
 		"version":       Version,
 		"socket":        s.Cfg.Socket,
 		"hosts":         append([]string{"local"}, s.Cfg.HostNames()...),
 		"auth_required": s.Cfg.Token != "",
+		"authenticated": true,
 	})
 }
 
@@ -774,16 +799,48 @@ func (s *Server) handleServeImageFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	clean := filepath.Clean(p)
-	if !isAllowedImageExt(strings.ToLower(filepath.Ext(clean))) {
+	ext := strings.ToLower(filepath.Ext(clean))
+	if !isAllowedImageExt(ext) {
 		writeJSONError(w, http.StatusForbidden, "only image files (.png, .jpg, .jpeg, .gif, .webp, .svg) are served")
 		return
 	}
-	fi, err := os.Stat(clean)
+	// Resolve symlinks and restrict served images to user home or system temp directory.
+	resolved, err := filepath.EvalSymlinks(clean)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "image not found")
+		return
+	}
+	if !isWithinAllowedRoots(resolved) {
+		writeJSONError(w, http.StatusForbidden, "image path outside allowed directories ($HOME, /tmp)")
+		return
+	}
+	fi, err := os.Stat(resolved)
 	if err != nil || fi.IsDir() {
 		writeJSONError(w, http.StatusNotFound, "image not found")
 		return
 	}
-	http.ServeFile(w, r, clean)
+	// Prevent inline SVG scripts from executing in the ntmux origin.
+	if ext == ".svg" {
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+	}
+	http.ServeFile(w, r, resolved)
+}
+
+func isWithinAllowedRoots(resolvedPath string) bool {
+	roots := []string{os.TempDir(), "/tmp"}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		roots = append(roots, home)
+	}
+	for _, root := range roots {
+		rClean, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			rClean = filepath.Clean(root)
+		}
+		if resolvedPath == rClean || strings.HasPrefix(resolvedPath, rClean+string(os.PathSeparator)) {
+			return true
+		}
+	}
+	return false
 }
 
 func isAllowedImageExt(ext string) bool {

@@ -63,3 +63,19 @@ Makefile service controls: `make start`, `make stop`, `make restart`, `make stat
 | `POST /api/upload` & `GET /api/file?path=...` | Image paste upload & inline image serving |
 | `GET /api/events` | Server-Sent Events stream of live session snapshots |
 | `WS /ws/sessions/{id}?cols=120&rows=36` | Raw PTY WebSocket attached to tmux |
+
+---
+
+## Security & Internet Exposure
+
+`ntmux` provides direct shell access to your `tmux` sessions, so it is hardened for remote/internet exposure:
+
+- **Fail-closed non-loopback bind:** `ntmux serve` refuses to bind any non-loopback address (`0.0.0.0`, LAN IP, etc.) without a strong token. Generate a 256-bit token with `ntmux token` and set `token = "..."` in `~/.config/ntmux/config.toml` (or `NTMUX_TOKEN` / `--token`).
+- **No tokens in URLs or `localStorage`:** Browsers sign in via `POST /api/auth/login`, which sets an `HttpOnly; SameSite=Strict` (and `Secure` over HTTPS) HMAC-signed session cookie. Scripts and LLMs use `Authorization: Bearer <token>`. Query-string `?token=` is rejected.
+- **Cross-Site WebSocket Hijacking (CSWSH) protection:** Strict Same-Origin verification on WebSocket upgrades (`allowed_origins` configurable in `config.toml`).
+- **Brute-force rate limiting & headers:** Per-IP auth rate limiting (`429 Too Many Requests`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `HSTS` over HTTPS, sandboxed SVG serving, and `/api/file` restricted to `$HOME` and `/tmp`.
+- **Recommended internet topologies:**
+  - **Tailscale:** `tailscale serve 7682` (keeps `ntmux` on `127.0.0.1:7682` with Tailscale HTTPS + ACLs + optional `ntmux` token).
+  - **Reverse proxy (Caddy / nginx / Cloudflare Tunnel):** run `ntmux serve --listen 127.0.0.1:7682 --token "$(ntmux token)" --trust-proxy` behind HTTPS.
+  - **Direct native TLS:** `ntmux serve --listen 0.0.0.0:7682 --token "$(ntmux token)" --tls-cert fullchain.pem --tls-key privkey.pem`.
+

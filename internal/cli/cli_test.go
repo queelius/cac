@@ -43,6 +43,13 @@ func TestCLICommands(t *testing.T) {
 	if code, out, _ := runCLI("themes"); code != 0 || !strings.Contains(out, "gruvbox-dark") {
 		t.Fatalf("unexpected themes: code=%d out=%q", code, out)
 	}
+	if code, out, _ := runCLI("token"); code != 0 || len(strings.TrimSpace(out)) != 64 {
+		t.Fatalf("expected 64-hex-char token, got code=%d out=%q", code, out)
+	}
+	// Fail-closed: refuse binding non-loopback without token!
+	if code, _, errOut := runCLI("serve", "--listen", "0.0.0.0:7682"); code != 2 || !strings.Contains(errOut, "REFUSING") {
+		t.Fatalf("expected fail-closed refusal on 0.0.0.0 without token, got code=%d err=%q", code, errOut)
+	}
 	if code, _, errOut := runCLI("bogus"); code != 2 || !strings.Contains(errOut, "plain 'tmux'") {
 		t.Fatalf("expected exit 2 pointing to plain tmux, got code=%d err=%q", code, errOut)
 	}

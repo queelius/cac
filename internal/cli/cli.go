@@ -94,6 +94,9 @@ func (a *App) Dispatch(ctx context.Context, args []string) int {
 		return a.cmdConfig(rest)
 	case "themes":
 		return a.cmdThemes()
+	case "token":
+		fmt.Fprintln(a.Out, server.GenerateToken())
+		return 0
 	case "version", "--version":
 		fmt.Fprintf(a.Out, "ntmux %s — ntmux is Not tmux (actually, it is tmux) [socket: %s]\n", server.Version, a.Cfg.Socket)
 		return 0
@@ -110,13 +113,33 @@ func (a *App) cmdServe(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(a.Err)
 	listen := fs.String("listen", a.Cfg.Listen, "address to bind (e.g. 127.0.0.1:7682 or 0.0.0.0:7682)")
-	token := fs.String("token", a.Cfg.Token, "optional bearer token for API & Web UI auth")
+	token := fs.String("token", a.Cfg.Token, "bearer token for API & Web UI auth (required on non-loopback)")
+	tlsCert := fs.String("tls-cert", a.Cfg.TLSCert, "path to TLS certificate PEM (enables HTTPS)")
+	tlsKey := fs.String("tls-key", a.Cfg.TLSKey, "path to TLS private key PEM (enables HTTPS)")
+	trustProxy := fs.Bool("trust-proxy", a.Cfg.TrustProxy, "trust X-Forwarded-For / X-Forwarded-Proto from reverse proxy")
+	insecureNoAuth := fs.Bool("insecure-no-auth", false, "explicitly allow binding non-loopback without auth (NOT recommended)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 
 	a.Cfg.Listen = *listen
 	a.Cfg.Token = *token
+	a.Cfg.TLSCert = *tlsCert
+	a.Cfg.TLSKey = *tlsKey
+	a.Cfg.TrustProxy = *trustProxy
+
+	// Fail closed: refuse to expose an unauthenticated shell on a non-loopback interface.
+	if !server.IsLoopbackListen(a.Cfg.Listen) && a.Cfg.Token == "" && !*insecureNoAuth {
+		fmt.Fprintf(a.Err, "ntmux serve: REFUSING to bind non-loopback address %q without a token.\n", a.Cfg.Listen)
+		fmt.Fprintln(a.Err, "  Generate one with `ntmux token` and pass --token / NTMUX_TOKEN / token in config.toml.")
+		fmt.Fprintln(a.Err, "  (Or pass --insecure-no-auth only on an isolated private network.)")
+		return 2
+	}
+	if (a.Cfg.TLSCert != "") != (a.Cfg.TLSKey != "") {
+		fmt.Fprintln(a.Err, "ntmux serve: both --tls-cert and --tls-key must be set together")
+		return 2
+	}
+
 	_, _ = a.Client.EnsureTmuxConf()
 
 	srv := server.New(a.Cfg, a.Client)
@@ -124,6 +147,7 @@ func (a *App) cmdServe(ctx context.Context, args []string) int {
 		Addr:              a.Cfg.Listen,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
@@ -136,9 +160,13 @@ func (a *App) cmdServe(ctx context.Context, args []string) int {
 		_ = httpSrv.Shutdown(shutCtx)
 	}()
 
-	url := "http://" + a.Cfg.Listen
+	scheme := "http"
+	if a.Cfg.TLSCert != "" {
+		scheme = "https"
+	}
+	url := scheme + "://" + a.Cfg.Listen
 	if strings.HasPrefix(a.Cfg.Listen, ":") {
-		url = "http://127.0.0.1" + a.Cfg.Listen
+		url = scheme + "://127.0.0.1" + a.Cfg.Listen
 	}
 	fmt.Fprintf(a.Out, "ntmux web & API listening on %s\n", url)
 	fmt.Fprintf(a.Out, "  Web UI:     %s/\n", url)
@@ -149,11 +177,20 @@ func (a *App) cmdServe(ctx context.Context, args []string) int {
 		fmt.Fprintf(a.Out, "  tmux:       tmux -L %s\n", a.Cfg.Socket)
 	}
 	if a.Cfg.Token != "" {
-		fmt.Fprintln(a.Out, "  Auth:       Bearer token enabled")
+		fmt.Fprintln(a.Out, "  Auth:       Bearer token + HttpOnly SameSite=Strict cookie + rate limiter")
+	}
+	if a.Cfg.TrustProxy {
+		fmt.Fprintln(a.Out, "  Proxy:      trusting X-Forwarded-For / X-Forwarded-Proto")
 	}
 
-	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		fmt.Fprintf(a.Err, "ntmux serve: %v\n", err)
+	var serveErr error
+	if a.Cfg.TLSCert != "" {
+		serveErr = httpSrv.ListenAndServeTLS(a.Cfg.TLSCert, a.Cfg.TLSKey)
+	} else {
+		serveErr = httpSrv.ListenAndServe()
+	}
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		fmt.Fprintf(a.Err, "ntmux serve: %v\n", serveErr)
 		return 1
 	}
 	return 0
@@ -223,8 +260,9 @@ Usage:
   ntmux [-v] [-L <socket>] [--config <path>] <command> [args...]
 
 Commands:
-  serve [--listen 127.0.0.1:7682] [--token <secret>]
+  serve [--listen 127.0.0.1:7682] [--token <secret>] [--tls-cert <crt> --tls-key <key>] [--trust-proxy]
                          Start Web UI, WebSocket PTY bridge, and /llms.txt HTTP API
+  token                  Generate a cryptographically random 256-bit auth token
   config [path|init|tmux]
                          Inspect or initialize ~/.config/ntmux/config.toml & tmux.conf
   themes                 List built-in & custom themes (~/.config/ntmux/themes/*.json)

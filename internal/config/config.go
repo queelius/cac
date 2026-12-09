@@ -27,12 +27,16 @@ type HostConfig struct {
 
 // Config holds the runtime configuration for ntmux.
 type Config struct {
-	Socket   string                `toml:"socket" json:"socket"`
-	Listen   string                `toml:"listen" json:"listen"`
-	Token    string                `toml:"token" json:"-"`
-	TmuxConf string                `toml:"tmux_conf" json:"tmux_conf"`
-	Presets  map[string]Preset     `toml:"presets" json:"presets"`
-	Hosts    map[string]HostConfig `toml:"hosts" json:"hosts"`
+	Socket         string                `toml:"socket" json:"socket"`
+	Listen         string                `toml:"listen" json:"listen"`
+	Token          string                `toml:"token" json:"-"`
+	TLSCert        string                `toml:"tls_cert" json:"-"`
+	TLSKey         string                `toml:"tls_key" json:"-"`
+	TrustProxy     bool                  `toml:"trust_proxy" json:"-"`
+	AllowedOrigins []string              `toml:"allowed_origins" json:"-"`
+	TmuxConf       string                `toml:"tmux_conf" json:"tmux_conf"`
+	Presets        map[string]Preset     `toml:"presets" json:"presets"`
+	Hosts          map[string]HostConfig `toml:"hosts" json:"hosts"`
 }
 
 // DefaultConfigDir returns ~/.config/ntmux (respecting XDG_CONFIG_HOME).
@@ -106,6 +110,18 @@ func Load(path string) (*Config, error) {
 		if fileCfg.Token != "" {
 			cfg.Token = fileCfg.Token
 		}
+		if fileCfg.TLSCert != "" {
+			cfg.TLSCert = expandHome(fileCfg.TLSCert)
+		}
+		if fileCfg.TLSKey != "" {
+			cfg.TLSKey = expandHome(fileCfg.TLSKey)
+		}
+		if fileCfg.TrustProxy {
+			cfg.TrustProxy = true
+		}
+		if len(fileCfg.AllowedOrigins) > 0 {
+			cfg.AllowedOrigins = fileCfg.AllowedOrigins
+		}
 		if fileCfg.TmuxConf != "" {
 			cfg.TmuxConf = expandHome(fileCfg.TmuxConf)
 		}
@@ -131,6 +147,15 @@ func Load(path string) (*Config, error) {
 	}
 	if v := os.Getenv("NTMUX_TOKEN"); v != "" {
 		cfg.Token = v
+	}
+	if v := os.Getenv("NTMUX_TLS_CERT"); v != "" {
+		cfg.TLSCert = expandHome(v)
+	}
+	if v := os.Getenv("NTMUX_TLS_KEY"); v != "" {
+		cfg.TLSKey = expandHome(v)
+	}
+	if v := os.Getenv("NTMUX_TRUST_PROXY"); v == "1" || v == "true" {
+		cfg.TrustProxy = true
 	}
 
 	return cfg, nil

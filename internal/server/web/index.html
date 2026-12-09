@@ -376,10 +376,12 @@
     <button id="btnPalette" class="hide-sm" title="Command palette (Alt+K)">⌘K</button>
     <button id="btnNotify" title="Toggle desktop notifications">🔕</button>
     <button id="btnViewFocus" class="active-tab">Terminal</button>
-    <button id="btnViewSplit" class="hide-sm" title="Interactive 2-pane split">Split</button>
+    <button id="btnViewSplit" class="hide-sm" title="Two browser panes viewing two sessions side-by-side">2-Up</button>
     <button id="btnViewGrid">Grid</button>
     <button id="btnViewDash" title="Fleet telemetry dashboard">Dashboard</button>
-    <button id="btnNew" class="primary">+ New</button>
+    <button id="btnQuickShell" class="primary" title="Open a new plain tmux shell session in 1 click">+ Shell</button>
+    <button id="btnNew" title="New session with custom directory, host, name, or preset">+ New…</button>
+    <button id="btnLogout" style="display:none;" title="Sign out (clear session cookie)">🔒</button>
     <a href="/llms.txt" target="_blank" class="hide-sm" style="color:var(--muted);text-decoration:none;font-family:var(--mono);font-size:11px;padding:0 3px;" title="LLM HTTP API documentation">/llms.txt</a>
     <span id="connBadge" class="conn-badge">…</span>
   </header>
@@ -419,8 +421,8 @@
           <span class="term-sub" id="activeSub"></span>
           <div class="spacer"></div>
           <button id="btnNewWin" title="New native tmux window (Ctrl-b c)">+Win</button>
-          <button id="btnSplitH" title="Split tmux pane side-by-side (Ctrl-b %)">Split ⬌</button>
-          <button id="btnSplitV" title="Split tmux pane top/bottom (Ctrl-b &quot;)">Split ⬍</button>
+          <button id="btnSplitH" title="Split tmux pane side-by-side (Ctrl-b %)">Pane ⬌</button>
+          <button id="btnSplitV" title="Split tmux pane top/bottom (Ctrl-b &quot;)">Pane ⬍</button>
           <button id="btnReader" title="Toggle KaTeX Math & Graphics Reader (Alt+M)">∑ Render</button>
           <button id="btnTags" title="Edit persistent multi-tags">Tags</button>
           <button id="btnProject" title="Set persistent project label">Project</button>
@@ -459,8 +461,8 @@
 
             <div id="emptyState" class="empty-state">
               <div style="font-size:15px;color:var(--text);font-weight:600;">ntmux is Not tmux (actually, it is tmux)</div>
-              <div>Click a session on the left, press <strong>Alt+K</strong>, or start one in any terminal:</div>
-              <div><code>tmux new -s mytask</code> &nbsp; or &nbsp; click <strong>+ New</strong></div>
+              <div>Start a shell in 1 click, or run <code>tmux new -s mytask</code> from any terminal:</div>
+              <div><button id="btnEmptyShell" class="primary" style="padding:7px 14px;font-size:13px;">+ Open New Shell</button></div>
             </div>
           </div>
 
@@ -551,16 +553,17 @@
   </form>
 </div>
 
-<!-- Auth Token Modal -->
+<!-- Auth Token Modal (sets HttpOnly SameSite=Strict cookie; never stored in localStorage or URLs) -->
 <div class="modal-backdrop" id="authModal">
   <form class="modal" id="authForm">
-    <h3>Bearer Token Required</h3>
+    <h3>Sign in to ntmux</h3>
     <div class="field">
-      <label>Enter server token (--token / CAC_TOKEN)</label>
-      <input id="authInput" type="password" placeholder="token" required />
+      <label>Enter server token (--token / NTMUX_TOKEN)</label>
+      <input id="authInput" type="password" placeholder="token" autocomplete="current-password" required />
     </div>
+    <div id="authError" style="color:var(--exited);font-size:11.5px;display:none;"></div>
     <div class="modal-actions">
-      <button type="submit" class="primary">Connect</button>
+      <button type="submit" class="primary">Sign in</button>
     </div>
   </form>
 </div>
@@ -609,7 +612,7 @@
     composerCollapsed: localStorage.getItem('cac_composer_collapsed') === '1',
     readerOpen: false,
     readerTimer: null,
-    token: localStorage.getItem('cac_token') || '',
+    authRequired: false,
     presets: {},
     hosts: ['local'],
     socketName: 'cac',
@@ -637,23 +640,18 @@
     t._timer = setTimeout(() => t.classList.remove('show'), 2400);
   }
 
-  function authHeaders(extra = {}) {
-    const h = { ...extra };
-    if (state.token) h['Authorization'] = 'Bearer ' + state.token;
-    return h;
-  }
-
-  function tokenQuery(prefix = '?') {
-    return state.token ? `${prefix}token=${encodeURIComponent(state.token)}` : '';
-  }
-
   async function api(path, opts = {}) {
     const res = await fetch(path, {
+      credentials: 'same-origin',
       ...opts,
-      headers: authHeaders(opts.headers || (opts.body && typeof opts.body === 'string' ? { 'Content-Type': 'application/json' } : {})),
+      headers: {
+        ...(opts.body && typeof opts.body === 'string' ? { 'Content-Type': 'application/json' } : {}),
+        ...(opts.headers || {}),
+      },
     });
     if (res.status === 401) {
       $('authModal').classList.add('open');
+      $('authInput').focus();
       throw new Error('Unauthorized');
     }
     const data = await res.json().catch(() => ({}));
@@ -1269,12 +1267,13 @@
     pane.lastRows = rows;
 
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsURL = `${proto}//${location.host}/ws/sessions/${encodeURIComponent(id)}?cols=${cols}&rows=${rows}${tokenQuery('&')}`;
+    const wsURL = `${proto}//${location.host}/ws/sessions/${encodeURIComponent(id)}?cols=${cols}&rows=${rows}`;
     const ws = new WebSocket(wsURL);
     ws.binaryType = 'arraybuffer';
     pane.ws = ws;
 
     ws.onopen = () => {
+      if (state.activePaneIdx === paneIdx && pane.term) pane.term.focus();
       ws.send(JSON.stringify({ type: 'resize', cols: pane.term.cols, rows: pane.term.rows }));
     };
     ws.onmessage = (ev) => {
@@ -1295,7 +1294,7 @@
       const res = await api(`/api/sessions/${encodeURIComponent(id)}/screen?lines=400&clean=1`);
       const raw = res.text || '';
       const html = (typeof window.cacRenderReader === 'function')
-        ? window.cacRenderReader(raw, { katex: window.katex, marked: window.marked, tokenQuery: tokenQuery('&') })
+        ? window.cacRenderReader(raw, { katex: window.katex, marked: window.marked })
         : `<pre>${escHTML(raw)}</pre>`;
 
       const atBottom = (body.scrollHeight - body.scrollTop - body.clientHeight) < 60;
@@ -1509,7 +1508,7 @@
   function connectSSE() {
     if (state.sse) state.sse.close();
     const badge = $('connBadge');
-    const es = new EventSource('/api/events' + tokenQuery('?'));
+    const es = new EventSource('/api/events');
     state.sse = es;
     es.onopen = () => { badge.textContent = 'live'; badge.className = 'conn-badge live'; };
     es.addEventListener('sessions', (ev) => { try { applySnapshot(JSON.parse(ev.data)); } catch {} });
@@ -1517,12 +1516,15 @@
   }
 
   async function loadMetadata() {
-    const h = await fetch('/api/health').then((r) => r.json());
-    state.socketName = h.socket || 'cac';
-    if (h.auth_required && !state.token) {
+    const h = await fetch('/api/health', { credentials: 'same-origin' }).then((r) => r.json());
+    state.authRequired = !!h.auth_required;
+    $('btnLogout').style.display = (state.authRequired && h.authenticated) ? 'inline-block' : 'none';
+    if (h.auth_required && !h.authenticated) {
       $('authModal').classList.add('open');
+      $('authInput').focus();
       return false;
     }
+    state.socketName = h.socket || 'default';
     const [p, th] = await Promise.all([api('/api/presets'), api('/api/themes')]);
     state.presets = p.presets || {};
     state.hosts = p.hosts || ['local'];
@@ -1554,7 +1556,7 @@
     box.style.display = 'flex';
     box.innerHTML = state.pendingImages.map((img, i) => `
       <span class="attach-chip">
-        <img src="${escHTML(img.url + tokenQuery('&'))}" />
+        <img src="${escHTML(img.url)}" />
         <span>${escHTML(img.path.split('/').pop())}</span>
         <button type="button" data-rm-img="${i}" style="border:none;padding:0 3px;background:transparent;">✕</button>
       </span>
@@ -1571,7 +1573,7 @@
     try {
       const fd = new FormData();
       fd.append('file', file, file.name || 'paste.png');
-      const res = await fetch('/api/upload', { method: 'POST', headers: authHeaders(), body: fd });
+      const res = await fetch('/api/upload', { method: 'POST', credentials: 'same-origin', body: fd });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'upload failed');
       state.pendingImages.push({ path: data.path, url: data.url });
@@ -1867,6 +1869,31 @@
     else if (e.key === 'Enter') { e.preventDefault(); const it = state.paletteItems[state.paletteIdx]; closePalette(); if (it) it.run(); }
   });
 
+  async function quickNewShell() {
+    try {
+      const res = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ preset: 'shell', host: 'local' }) });
+      await refreshSessions();
+      if (res.session) {
+        if (state.view === 'grid' || state.view === 'dash') setView('focus');
+        selectSessionInPane(state.activePaneIdx, res.session.id);
+      }
+      showToast(`Started ${res.session?.id || 'shell'}`);
+    } catch (err) { showToast(err.message); }
+  }
+
+  $('btnQuickShell').addEventListener('click', quickNewShell);
+  $('btnEmptyShell').addEventListener('click', quickNewShell);
+  $('btnLogout').addEventListener('click', async () => {
+    await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
+    if (state.sse) state.sse.close();
+    disconnectPane(state.panes[0]);
+    disconnectPane(state.panes[1]);
+    $('btnLogout').style.display = 'none';
+    $('authModal').classList.add('open');
+    $('authInput').value = '';
+    $('authInput').focus();
+  });
+
   $('btnNew').addEventListener('click', () => { $('newModal').classList.add('open'); $('newCwd').focus(); });
   $('btnCancelNew').addEventListener('click', () => $('newModal').classList.remove('open'));
   $('newModal').addEventListener('click', (e) => { if (e.target === $('newModal')) $('newModal').classList.remove('open'); });
@@ -1896,10 +1923,29 @@
 
   $('authForm').addEventListener('submit', async (e) => {
     e.preventDefault();
-    state.token = $('authInput').value.trim();
-    localStorage.setItem('cac_token', state.token);
-    $('authModal').classList.remove('open');
-    await init();
+    const errEl = $('authError');
+    errEl.style.display = 'none';
+    const tok = $('authInput').value.trim();
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: tok }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        errEl.textContent = data.error || `HTTP ${res.status}`;
+        errEl.style.display = 'block';
+        return;
+      }
+      $('authInput').value = '';
+      $('authModal').classList.remove('open');
+      await init();
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.style.display = 'block';
+    }
   });
 
   // Zero-blink Composer: Shift+Enter grows upward without resizing terminal, Ctrl+V pastes images, ↑/↓ cycles history

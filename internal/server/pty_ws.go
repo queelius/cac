@@ -14,15 +14,6 @@ import (
 	"github.com/queelius/ntmux/internal/tmux"
 )
 
-var wsUpgrader = websocket.Upgrader{
-	ReadBufferSize:  4096,
-	WriteBufferSize: 4096,
-	CheckOrigin: func(r *http.Request) bool {
-		// Allow local/Tailscale/SSH-tunneled browser origins; auth is enforced by bearer token if configured.
-		return true
-	},
-}
-
 type wsControlMsg struct {
 	Type string `json:"type"`
 	Cols uint16 `json:"cols"`
@@ -42,7 +33,12 @@ func (s *Server) handleWSAttach(w http.ResponseWriter, r *http.Request) {
 	cols := parseUint16Query(r, "cols", 120)
 	rows := parseUint16Query(r, "rows", 36)
 
-	conn, err := wsUpgrader.Upgrade(w, r, nil)
+	upgrader := websocket.Upgrader{
+		ReadBufferSize:  4096,
+		WriteBufferSize: 4096,
+		CheckOrigin:     s.checkWSOrigin,
+	}
+	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
