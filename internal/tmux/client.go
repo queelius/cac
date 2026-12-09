@@ -150,20 +150,31 @@ type NewOptions struct {
 	Height int
 }
 
+type screenCacheEntry struct {
+	paneID       string
+	lastActivity int64
+	dead         bool
+	screen       string
+	tail         []string
+}
+
 // Client provides structured operations over local and SSH-federated tmux servers.
 type Client struct {
-	Cfg    *config.Config
-	Runner Runner
-	Meta   *meta.Store
-	Now    func() time.Time
+	Cfg         *config.Config
+	Runner      Runner
+	Meta        *meta.Store
+	Now         func() time.Time
+	screenMu    sync.Mutex
+	screenCache map[string]screenCacheEntry
 }
 
 func NewClient(cfg *config.Config, runner Runner) *Client {
 	return &Client{
-		Cfg:    cfg,
-		Runner: runner,
-		Meta:   meta.Open(""),
-		Now:    time.Now,
+		Cfg:         cfg,
+		Runner:      runner,
+		Meta:        meta.Open(""),
+		Now:         time.Now,
+		screenCache: map[string]screenCacheEntry{},
 	}
 }
 
@@ -408,16 +419,53 @@ func (c *Client) ListSessions(ctx context.Context, host string, includeScreen bo
 				hi := hooks[sessions[idx].Name]
 				if includeScreen {
 					ref := SessionRef{Name: sessions[idx].Name, Host: host}
-					screen, err := c.CapturePane(ctx, ref, 60, false)
-					if err == nil {
-						sessions[idx].Status = ClassifyStatus(sessions[idx].Dead, hi.status, hi.ts, sessions[idx].LastActivityAt, screen, now)
-						sessions[idx].Tail = TailPreview(screen, 4)
-						if u := DetectRemoteURL(screen); u != "" && u != sessions[idx].RemoteURL {
-							sessions[idx].RemoteURL = u
-							_ = c.SetOption(ctx, ref, "@ntmux_remote_url", u)
+					cacheKey := host + "\x00" + sessions[idx].Name
+					var (
+						screen string
+						tail   []string
+						hit    bool
+					)
+					c.screenMu.Lock()
+					if c.screenCache != nil {
+						if ce, ok := c.screenCache[cacheKey]; ok &&
+							ce.paneID == sessions[idx].PaneID &&
+							ce.lastActivity == sessions[idx].LastActivityAt &&
+							ce.dead == sessions[idx].Dead {
+							screen = ce.screen
+							tail = ce.tail
+							hit = true
 						}
+					}
+					c.screenMu.Unlock()
+
+					if hit {
+						sessions[idx].Status = ClassifyStatus(sessions[idx].Dead, hi.status, hi.ts, sessions[idx].LastActivityAt, screen, now)
+						sessions[idx].Tail = tail
 					} else {
-						sessions[idx].Status = ClassifyStatus(sessions[idx].Dead, hi.status, hi.ts, sessions[idx].LastActivityAt, "", now)
+						captured, err := c.CapturePane(ctx, ref, 60, false)
+						if err == nil {
+							tail = TailPreview(captured, 4)
+							sessions[idx].Status = ClassifyStatus(sessions[idx].Dead, hi.status, hi.ts, sessions[idx].LastActivityAt, captured, now)
+							sessions[idx].Tail = tail
+							c.screenMu.Lock()
+							if c.screenCache == nil {
+								c.screenCache = map[string]screenCacheEntry{}
+							}
+							c.screenCache[cacheKey] = screenCacheEntry{
+								paneID:       sessions[idx].PaneID,
+								lastActivity: sessions[idx].LastActivityAt,
+								dead:         sessions[idx].Dead,
+								screen:       captured,
+								tail:         tail,
+							}
+							c.screenMu.Unlock()
+							if u := DetectRemoteURL(captured); u != "" && u != sessions[idx].RemoteURL {
+								sessions[idx].RemoteURL = u
+								_ = c.SetOption(ctx, ref, "@ntmux_remote_url", u)
+							}
+						} else {
+							sessions[idx].Status = ClassifyStatus(sessions[idx].Dead, hi.status, hi.ts, sessions[idx].LastActivityAt, "", now)
+						}
 					}
 				} else {
 					sessions[idx].Status = ClassifyStatus(sessions[idx].Dead, hi.status, hi.ts, sessions[idx].LastActivityAt, "", now)

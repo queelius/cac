@@ -43,7 +43,7 @@ type Server struct {
 
 func (s *Server) snapshotJSON(ctx context.Context) string {
 	s.snapMu.Lock()
-	if s.snapPayload != "" && time.Since(s.snapAt) < 1800*time.Millisecond {
+	if s.snapPayload != "" && time.Since(s.snapAt) < 2500*time.Millisecond {
 		p := s.snapPayload
 		s.snapMu.Unlock()
 		return p
@@ -773,7 +773,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	last := sendSnapshot("")
-	pollTick := time.NewTicker(2 * time.Second)
+	pollTick := time.NewTicker(3 * time.Second)
 	keepaliveTick := time.NewTicker(15 * time.Second)
 	defer pollTick.Stop()
 	defer keepaliveTick.Stop()

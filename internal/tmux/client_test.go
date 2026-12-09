@@ -3,9 +3,11 @@ package tmux
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -99,6 +101,61 @@ $$
 	}
 	if !strings.Contains(cleaned, `$$`) || strings.Contains(cleaned, "? for shortcuts") {
 		t.Fatalf("unexpected cleaned transcript:\n%s", cleaned)
+	}
+}
+
+type countingRunner struct {
+	activity     int64
+	captureCount atomic.Int32
+}
+
+func (r *countingRunner) Run(_ context.Context, _ string, _ io.Reader, args ...string) (string, string, error) {
+	if len(args) > 0 && args[0] == "list-panes" {
+		fields := []string{
+			"demo", "1", "bash", "1", "%0", "1", "1", "", "/tmp", "bash", "0", "0",
+			"1000", fmt.Sprintf("%d", r.activity), "0", "", "", "", "", "", "0", "", "", "", "120", "40",
+		}
+		return strings.Join(fields, fieldSep) + "\n", "", nil
+	}
+	if len(args) > 0 && args[0] == "capture-pane" {
+		r.captureCount.Add(1)
+		return "hello world\n", "", nil
+	}
+	return "", "", nil
+}
+func (r *countingRunner) AttachCommand(_, _ string, _ bool) (*exec.Cmd, bool) { return nil, false }
+func (r *countingRunner) ShellCommand(_ string, _ ...string) string           { return "" }
+
+func TestScreenCacheSkipsIdleCapture(t *testing.T) {
+	cfg := config.Default()
+	cr := &countingRunner{activity: 1000}
+	client := NewClient(cfg, cr)
+	client.Meta = meta.Open(t.TempDir() + "/meta.json")
+	client.Now = func() time.Time { return time.Unix(1050, 0) }
+
+	// First call captures pane once.
+	if _, err := client.ListSessions(context.Background(), "local", true); err != nil {
+		t.Fatal(err)
+	}
+	if got := cr.captureCount.Load(); got != 1 {
+		t.Fatalf("expected 1 capture on first call, got %d", got)
+	}
+
+	// Second call with unchanged activity hits cache -> still 1 capture!
+	if _, err := client.ListSessions(context.Background(), "local", true); err != nil {
+		t.Fatal(err)
+	}
+	if got := cr.captureCount.Load(); got != 1 {
+		t.Fatalf("expected cache hit (still 1 capture), got %d", got)
+	}
+
+	// Activity advances -> triggers fresh capture.
+	cr.activity = 1051
+	if _, err := client.ListSessions(context.Background(), "local", true); err != nil {
+		t.Fatal(err)
+	}
+	if got := cr.captureCount.Load(); got != 2 {
+		t.Fatalf("expected 2 captures after activity change, got %d", got)
 	}
 }
 

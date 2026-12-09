@@ -7,7 +7,7 @@ Type=simple
 ExecStart=%h/.local/bin/ntmux serve
 Restart=on-failure
 RestartSec=2
-Environment=PATH=%h/.local/bin:/snap/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin:/snap/bin
 
 [Install]
 WantedBy=default.target
