@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/queelius/ntmux/internal/config"
-	"github.com/queelius/ntmux/internal/omni"
 	"github.com/queelius/ntmux/internal/themes"
 	"github.com/queelius/ntmux/internal/tmux"
 )
@@ -115,7 +114,6 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/sessions/{id}/panes/{pane}/select", s.withAuth(s.handleSelectPane))
 	s.mux.HandleFunc("DELETE /api/sessions/{id}/panes/{pane}", s.withAuth(s.handleKillPane))
 
-	s.mux.HandleFunc("POST /api/omni", s.withAuth(s.handleLaunchOmni))
 	s.mux.HandleFunc("POST /api/upload", s.withAuth(s.handleUpload))
 	s.mux.HandleFunc("GET /api/file", s.withAuth(s.handleServeImageFile))
 
@@ -656,54 +654,6 @@ func (s *Server) handleKillPane(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleLaunchOmni(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Agent string `json:"agent"` // agy, claude, codex, or shell
-	}
-	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&req)
-	}
-	if req.Agent == "" {
-		req.Agent = "agy"
-	}
-	base := "http://" + r.Host
-	if r.TLS != nil {
-		base = "https://" + r.Host
-	}
-	dir, err := omni.EnsureWorkspace("", base)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	// Reuse existing "omni" session if already running.
-	if existing, err := s.Client.GetSession(r.Context(), tmux.ParseRef("omni")); err == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"session": existing, "workspace": dir, "reused": true})
-		return
-	}
-	var cmd []string
-	if p, ok := s.Cfg.Presets[req.Agent]; ok {
-		cmd = p.Cmd
-	} else if req.Agent != "shell" {
-		cmd = []string{req.Agent}
-	}
-	sess, err := s.Client.NewSession(r.Context(), tmux.NewOptions{
-		Name:  "omni",
-		Host:  "local",
-		Agent: req.Agent,
-		Cwd:   dir,
-		Cmd:   cmd,
-		Note:  "Fleet commander (INSTRUCTIONS.md)",
-	})
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	_ = s.Client.SetPinned(r.Context(), tmux.ParseRef(sess.ID), true)
-	_, _ = s.Client.AddTags(r.Context(), tmux.ParseRef(sess.ID), []string{"omni"})
-	sess, _ = s.Client.GetSession(r.Context(), tmux.ParseRef(sess.ID))
-	writeJSON(w, http.StatusCreated, map[string]any{"session": sess, "workspace": dir, "reused": false})
-}
-
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	// Accept raw image body or multipart upload (up to 20MB), save into /tmp/cac-uploads/
 	r.Body = http.MaxBytesReader(w, r.Body, 20<<20)
@@ -918,7 +868,6 @@ POST   %s/api/sessions/{id}/project   Body: {"project": "my-project"}
 POST   %s/api/sessions/{id}/status    Body: {"status": "working|waiting|idle"}
 DELETE %s/api/sessions/{id}
 
-POST   %s/api/omni                    Body: {"agent": "agy|claude|codex"}
 POST   %s/api/upload                  (multipart or raw image/* -> {path, url, size})
 GET    %s/api/file?path=/abs/img.png  (serves image files for inline rendering)
 
@@ -932,7 +881,7 @@ WS     %s/ws/sessions/{id}[?cols=120&rows=36]
 		base, base, base, base, base, base, base, base, base,
 		base, base, base, base, base, base, base,
 		base, base, base, base, base, base, base, base,
-		base, base, base, base,
+		base, base, base,
 		strings.Replace(base, "http", "ws", 1),
 	)
 }

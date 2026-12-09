@@ -378,8 +378,7 @@
     <button id="btnViewFocus" class="active-tab">Terminal</button>
     <button id="btnViewSplit" class="hide-sm" title="Interactive 2-pane split">Split</button>
     <button id="btnViewGrid">Grid</button>
-    <button id="btnViewDash" title="Fleet telemetry & Omni launcher">Dashboard</button>
-    <button id="btnOmni" class="hide-sm" title="Open/Launch Omni fleet commander">✦ Omni</button>
+    <button id="btnViewDash" title="Fleet telemetry dashboard">Dashboard</button>
     <button id="btnNew" class="primary">+ New</button>
     <a href="/llms.txt" target="_blank" class="hide-sm" style="color:var(--muted);text-decoration:none;font-family:var(--mono);font-size:11px;padding:0 3px;" title="LLM HTTP API documentation">/llms.txt</a>
     <span id="connBadge" class="conn-badge">…</span>
@@ -1407,13 +1406,6 @@
     dv.innerHTML = `
       <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
         <h2 style="margin:0;font-size:17px;">Fleet Telemetry Dashboard</h2>
-        <div class="spacer"></div>
-        <select id="omniAgentPick" style="padding:4px 8px;">
-          <option value="agy">Omni via agy</option>
-          <option value="claude">Omni via claude</option>
-          <option value="codex">Omni via codex</option>
-        </select>
-        <button id="btnDashOmni" class="primary">✦ Open Omni Fleet Commander</button>
       </div>
 
       <div class="dash-kpis">
@@ -1437,20 +1429,6 @@
         </div>
       </div>
     `;
-
-    $('btnDashOmni').addEventListener('click', () => launchOmni($('omniAgentPick').value));
-  }
-
-  async function launchOmni(agent = 'agy') {
-    try {
-      const res = await api('/api/omni', { method: 'POST', body: JSON.stringify({ agent }) });
-      await refreshSessions();
-      setView('focus');
-      if (res.session) selectSessionInPane(0, res.session.id);
-      showToast(res.reused ? 'Focused Omni fleet commander' : `Launched Omni (${agent}) in ${res.workspace}`);
-    } catch (err) {
-      showToast(err.message);
-    }
   }
 
   function setView(v) {
@@ -1635,7 +1613,6 @@
       }
     }
     const actions = [
-      { label: '✦ Open Omni Fleet Commander', hint: 'omni', run: () => launchOmni('agy') },
       { label: '∑ Toggle KaTeX / Graphics Reader', hint: 'Alt+M', run: () => setReaderOpen(!state.readerOpen) },
       { label: '+ New session', hint: 'action', run: () => { $('newModal').classList.add('open'); $('newCwd').focus(); } },
       { label: 'View: Telemetry Dashboard', hint: 'view', run: () => setView('dash') },
@@ -1825,7 +1802,6 @@
   $('btnViewSplit').addEventListener('click', () => setView(state.view === 'split' ? 'focus' : 'split'));
   $('btnViewGrid').addEventListener('click', () => setView('grid'));
   $('btnViewDash').addEventListener('click', () => setView('dash'));
-  $('btnOmni').addEventListener('click', () => launchOmni('agy'));
   $('btnRefresh').addEventListener('click', refreshSessions);
   $('btnReader').addEventListener('click', () => setReaderOpen(!state.readerOpen));
   $('btnReaderClose').addEventListener('click', () => setReaderOpen(false));

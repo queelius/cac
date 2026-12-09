@@ -38,7 +38,7 @@ Makefile service controls: `make start`, `make stop`, `make restart`, `make stat
   - **KaTeX Math, Markdown & Inline Graphics (`∑ Render`, `Alt+M`):** pre-Markdown KaTeX extraction handles multi-line and tmux-wrapped `$$...$$` / `\[...\]` / `$...$`, GFM tables, `:ntmux:img /path.png`, `:ntmux:note`, and detected local image paths.
   - **Persistent Projects & Multi-Tags:** group by `Flat | Project | Tag`, filter by tag chips, persisted in `~/.local/state/ntmux/meta.json`.
   - **Remote Control URL Detection:** detects `claude.ai/code/...`, Antigravity remote, Codex cloud, and tunnel URLs (`↗ Remote`).
-  - **2-up Split, Fleet Grid, Telemetry Dashboard, Command Palette (`Alt+K`), and `✦ Omni`:** side-by-side interactive terminals, telemetry breakdown, and one-click Omni fleet commander (`~/.local/state/ntmux/omni/INSTRUCTIONS.md` symlinked to `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`).
+  - **2-up Split, Fleet Grid, Telemetry Dashboard & Command Palette (`Alt+K`):** side-by-side interactive terminals, fleet cards, and telemetry breakdown by status/agent/project/tag.
 
 ---
 
@@ -60,7 +60,6 @@ Makefile service controls: `make start`, `make stop`, `make restart`, `make stat
 | `POST /api/sessions/{id}/panes/{pane}/select` | Focus pane (`%N`) |
 | `DELETE /api/sessions/{id}/panes/{pane}` | Close pane (`%N`) |
 | `POST /api/sessions/{id}/pin` / `note` / `tags` / `project` / `rename` | Session organization & lifecycle |
-| `POST /api/omni` | Launch/focus Omni fleet commander |
 | `POST /api/upload` & `GET /api/file?path=...` | Image paste upload & inline image serving |
 | `GET /api/events` | Server-Sent Events stream of live session snapshots |
 | `WS /ws/sessions/{id}?cols=120&rows=36` | Raw PTY WebSocket attached to tmux |
