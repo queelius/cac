@@ -165,14 +165,14 @@
       return isBlock ? `\n\n@@CACHTML${idx}@@\n\n` : `@@CACHTML${idx}@@`;
     };
 
-    // :cac:img and :cac:note directives
-    text = text.replace(/^:cac:img\s+(\/\S+)$/gm, (_, p) =>
+    // :ntmux:img / :cac:img and :ntmux:note / :cac:note directives
+    text = text.replace(/^:(?:ntmux|cac):img\s+(\/\S+)$/gm, (_, p) =>
       stashHTML(
         `<img class="cac-inline-img" src="/api/file?path=${encodeURIComponent(p)}${tokenQuery}" alt="${escHTML(p)}" title="${escHTML(p)}" onclick="window.open(this.src,'_blank')" />`,
         true
       )
     );
-    text = text.replace(/^:cac:note\s+(.+)$/gm, (_, note) =>
+    text = text.replace(/^:(?:ntmux|cac):note\s+(.+)$/gm, (_, note) =>
       stashHTML(`<div class="cac-callout">${escHTML(note)}</div>`, true)
     );
 

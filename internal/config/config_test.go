@@ -8,8 +8,8 @@ import (
 
 func TestDefaultConfig(t *testing.T) {
 	cfg := Default()
-	if cfg.Socket != "cac" {
-		t.Fatalf("expected default socket cac, got %q", cfg.Socket)
+	if cfg.Socket != "default" {
+		t.Fatalf("expected default socket 'default', got %q", cfg.Socket)
 	}
 	for _, preset := range []string{"claude", "codex", "agy", "shell"} {
 		if _, ok := cfg.Presets[preset]; !ok {
@@ -22,7 +22,7 @@ func TestLoadMergesTOMLAndEnv(t *testing.T) {
 	dir := t.TempDir()
 	cfgFile := filepath.Join(dir, "config.toml")
 	content := `
-socket = "my-cac"
+socket = "my-ntmux"
 listen = "127.0.0.1:9999"
 
 [presets.aider]
@@ -37,12 +37,12 @@ default_dir = "/work"
 		t.Fatal(err)
 	}
 
-	t.Setenv("CAC_TOKEN", "secret123")
+	t.Setenv("NTMUX_TOKEN", "secret123")
 	cfg, err := Load(cfgFile)
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
-	if cfg.Socket != "my-cac" {
+	if cfg.Socket != "my-ntmux" {
 		t.Fatalf("got socket %q", cfg.Socket)
 	}
 	if cfg.Listen != "127.0.0.1:9999" {
@@ -59,13 +59,13 @@ default_dir = "/work"
 	}
 
 	hc := cfg.ResolveHost("gpu01")
-	if hc.SSHTarget != "alex@gpu01" || hc.Socket != "my-cac" || hc.DefaultDir != "/work" {
+	if hc.SSHTarget != "alex@gpu01" || hc.Socket != "my-ntmux" || hc.DefaultDir != "/work" {
 		t.Fatalf("unexpected resolved host: %+v", hc)
 	}
 
 	// Zero-config ad-hoc SSH host fallback
 	adhoc := cfg.ResolveHost("box.example.com")
-	if adhoc.SSHTarget != "box.example.com" || adhoc.Socket != "my-cac" {
+	if adhoc.SSHTarget != "box.example.com" || adhoc.Socket != "my-ntmux" {
 		t.Fatalf("unexpected adhoc host: %+v", adhoc)
 	}
 }

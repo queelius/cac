@@ -25,7 +25,7 @@ type HostConfig struct {
 	SSHArgs    []string `toml:"ssh_args" json:"ssh_args,omitempty"`
 }
 
-// Config holds the runtime configuration for cac.
+// Config holds the runtime configuration for ntmux.
 type Config struct {
 	Socket   string                `toml:"socket" json:"socket"`
 	Listen   string                `toml:"listen" json:"listen"`
@@ -35,19 +35,19 @@ type Config struct {
 	Hosts    map[string]HostConfig `toml:"hosts" json:"hosts"`
 }
 
-// DefaultConfigDir returns ~/.config/cac (respecting XDG_CONFIG_HOME).
+// DefaultConfigDir returns ~/.config/ntmux (respecting XDG_CONFIG_HOME).
 func DefaultConfigDir() string {
 	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
-		return filepath.Join(xdg, "cac")
+		return filepath.Join(xdg, "ntmux")
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return ".cac"
+		return ".ntmux"
 	}
-	return filepath.Join(home, ".config", "cac")
+	return filepath.Join(home, ".config", "ntmux")
 }
 
-// DefaultConfigPath returns ~/.config/cac/config.toml.
+// DefaultConfigPath returns ~/.config/ntmux/config.toml.
 func DefaultConfigPath() string {
 	return filepath.Join(DefaultConfigDir(), "config.toml")
 }
@@ -56,8 +56,8 @@ func DefaultConfigPath() string {
 func Default() *Config {
 	dir := DefaultConfigDir()
 	return &Config{
-		Socket:   "cac",
-		Listen:   "127.0.0.1:7681",
+		Socket:   "default",
+		Listen:   "127.0.0.1:7682",
 		TmuxConf: filepath.Join(dir, "tmux.conf"),
 		Presets: map[string]Preset{
 			"claude": {
@@ -85,7 +85,7 @@ func Default() *Config {
 func Load(path string) (*Config, error) {
 	cfg := Default()
 	if path == "" {
-		if envPath := os.Getenv("CAC_CONFIG"); envPath != "" {
+		if envPath := os.Getenv("NTMUX_CONFIG"); envPath != "" {
 			path = envPath
 		} else {
 			path = DefaultConfigPath()
@@ -123,13 +123,13 @@ func Load(path string) (*Config, error) {
 	}
 
 	// Environment variable overrides
-	if v := os.Getenv("CAC_SOCKET"); v != "" {
+	if v := os.Getenv("NTMUX_SOCKET"); v != "" {
 		cfg.Socket = v
 	}
-	if v := os.Getenv("CAC_LISTEN"); v != "" {
+	if v := os.Getenv("NTMUX_LISTEN"); v != "" {
 		cfg.Listen = v
 	}
-	if v := os.Getenv("CAC_TOKEN"); v != "" {
+	if v := os.Getenv("NTMUX_TOKEN"); v != "" {
 		cfg.Token = v
 	}
 
@@ -176,12 +176,17 @@ func (c *Config) PresetNames() []string {
 
 // SampleTOML returns a commented starter config.toml.
 func SampleTOML() string {
-	return `# cac configuration (~/.config/cac/config.toml)
-# Everything works out of the box with zero config; customize as needed.
+	return `# ntmux configuration (~/.config/ntmux/config.toml)
+# ntmux is Not tmux (actually, it is tmux).
+# Everything works out of the box with zero config on your normal tmux server.
 
-socket = "cac"
-listen = "127.0.0.1:7681"
+socket = "default"
+listen = "127.0.0.1:7682"
 # token = "optional-secret-for-http-api"
+
+[presets.shell]
+cmd = []
+description = "Plain login shell"
 
 [presets.claude]
 cmd = ["claude"]
@@ -195,17 +200,12 @@ description = "OpenAI Codex CLI agent"
 cmd = ["agy"]
 description = "Antigravity CLI agent"
 
-[presets.shell]
-cmd = []
-description = "Plain login shell"
-
 # Add remote SSH hosts here (zero daemon needed on remote — just ssh + tmux).
-# Tip: enable SSH ControlMaster in ~/.ssh/config for instant (~30ms) commands.
 #
-# [hosts.workstation]
-# ssh_target = "workstation"
-# socket = "cac"
-# default_dir = "~/github"
+# [hosts.frodo]
+# ssh_target = "192.168.0.204"
+# socket = "default"
+# default_dir = "~"
 `
 }
 

@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/queelius/cac/internal/tmux"
+	"github.com/queelius/ntmux/internal/tmux"
 )
 
 // ActiveTTYWindow is how recently a TTY must have had output to be considered actively streaming.

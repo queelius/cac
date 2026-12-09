@@ -1,4 +1,4 @@
-module github.com/queelius/cac
+module github.com/queelius/ntmux
 
 go 1.22.2
 

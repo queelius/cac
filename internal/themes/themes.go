@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/queelius/cac/internal/config"
+	"github.com/queelius/ntmux/internal/config"
 )
 
 // Theme defines both Web UI CSS variables and the full xterm.js 16-color palette.
@@ -18,7 +18,7 @@ type Theme struct {
 	Xterm map[string]string `json:"xterm"`
 }
 
-// DefaultDir returns ~/.config/cac/themes.
+// DefaultDir returns ~/.config/ntmux/themes.
 func DefaultDir() string {
 	return filepath.Join(config.DefaultConfigDir(), "themes")
 }
@@ -190,7 +190,7 @@ func LoadAll(dir string) []Theme {
 	return out
 }
 
-// EnsureDir creates ~/.config/cac/themes so users can drop custom *.json themes directly into it.
+// EnsureDir creates ~/.config/ntmux/themes so users can drop custom *.json themes directly into it.
 func EnsureDir(dir string) (string, error) {
 	if dir == "" {
 		dir = DefaultDir()

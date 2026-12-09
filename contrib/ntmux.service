@@ -1,10 +1,10 @@
 [Unit]
-Description=cac (Coding Agent Console) Web UI & HTTP API
+Description=ntmux — ntmux is Not tmux (Web UI & HTTP API over native tmux)
 After=network.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/cac serve
+ExecStart=%h/.local/bin/ntmux serve
 Restart=on-failure
 RestartSec=2
 Environment=PATH=%h/.local/bin:/snap/bin:/usr/local/bin:/usr/bin:/bin

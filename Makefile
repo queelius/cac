@@ -1,11 +1,11 @@
 PREFIX ?= $(HOME)/.local/bin
 UNIT_DIR ?= $(HOME)/.config/systemd/user
-SERVICE := cac-serve.service
+SERVICE := ntmux.service
 
 .PHONY: build test test-race install clean service-install service-uninstall start stop restart status logs
 
 build:
-	go build -o cac ./cmd/cac
+	go build -o ntmux ./cmd/ntmux
 
 test:
 	go test -v ./...
@@ -15,10 +15,10 @@ test-race:
 
 install: build
 	mkdir -p $(PREFIX)
-	install -m 0755 cac $(PREFIX)/cac
+	install -m 0755 ntmux $(PREFIX)/ntmux
 
 clean:
-	rm -f cac
+	rm -f ntmux cac
 
 service-install: install
 	mkdir -p $(UNIT_DIR)

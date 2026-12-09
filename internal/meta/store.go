@@ -24,16 +24,16 @@ type Store struct {
 	BySession map[string]Entry `json:"by_session"`
 }
 
-// DefaultPath returns ~/.local/state/cac/meta.json (respecting XDG_STATE_HOME).
+// DefaultPath returns ~/.local/state/ntmux/meta.json (respecting XDG_STATE_HOME).
 func DefaultPath() string {
 	if xdg := os.Getenv("XDG_STATE_HOME"); xdg != "" {
-		return filepath.Join(xdg, "cac", "meta.json")
+		return filepath.Join(xdg, "ntmux", "meta.json")
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return ".cac-meta.json"
+		return ".ntmux-meta.json"
 	}
-	return filepath.Join(home, ".local", "state", "cac", "meta.json")
+	return filepath.Join(home, ".local", "state", "ntmux", "meta.json")
 }
 
 // Open loads (or initializes) a Store at path.

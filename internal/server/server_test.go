@@ -16,9 +16,9 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/queelius/cac/internal/config"
-	"github.com/queelius/cac/internal/meta"
-	"github.com/queelius/cac/internal/tmux"
+	"github.com/queelius/ntmux/internal/config"
+	"github.com/queelius/ntmux/internal/meta"
+	"github.com/queelius/ntmux/internal/tmux"
 )
 
 func setupTestServer(t *testing.T, token string) (*httptest.Server, *tmux.Client) {
@@ -57,7 +57,7 @@ func TestHTTPAPIAndAuthAndWebSocketPTY(t *testing.T) {
 	}
 	htmlBody, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if !strings.Contains(string(htmlBody), "cac") {
+	if !strings.Contains(string(htmlBody), "ntmux") {
 		t.Fatal("expected embedded web UI HTML")
 	}
 
@@ -283,6 +283,16 @@ func TestHTTPAPIAndAuthAndWebSocketPTY(t *testing.T) {
 		t.Fatalf("GET /api/file failed: resp=%v err=%v", imgRes, err)
 	}
 	imgRes.Body.Close()
+
+	// Native tmux window & pane split API.
+	res, winOut := doJSON("POST", "/api/sessions/api-demo/windows", map[string]any{"name": "aux", "cmd": []string{"/bin/sh"}})
+	if res.StatusCode != http.StatusCreated || winOut["ok"] != true {
+		t.Fatalf("POST /windows failed: %d %v", res.StatusCode, winOut)
+	}
+	res, splitOut := doJSON("POST", "/api/sessions/api-demo/split", map[string]any{"direction": "h", "cmd": []string{"/bin/sh"}})
+	if res.StatusCode != http.StatusCreated || splitOut["ok"] != true {
+		t.Fatalf("POST /split failed: %d %v", res.StatusCode, splitOut)
+	}
 
 	// Rename via POST /api/sessions/api-demo/rename -> api-renamed.
 	res, renData := doJSON("POST", "/api/sessions/api-demo/rename", map[string]any{"name": "api-renamed"})

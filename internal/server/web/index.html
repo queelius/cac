@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>cac — Coding Agent Console</title>
+  <title>ntmux — ntmux is Not tmux</title>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.min.css" />
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" />
   <style>
@@ -120,6 +120,26 @@
     .s-tail.note { color: var(--accent); font-family: var(--sans); font-style: italic; }
     .s-mini-tags { display: flex; gap: 4px; flex-wrap: nowrap; overflow: hidden; }
     .s-mini-tag { font-family: var(--mono); font-size: 9.5px; color: var(--muted); background: var(--bg); border: 1px solid var(--border); border-radius: 3px; padding: 0 4px; }
+    .s-windows { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 2px; }
+    .s-win-pill {
+      font-family: var(--mono); font-size: 10px; padding: 1px 6px; border-radius: 4px;
+      background: var(--bg); border: 1px solid var(--border); color: var(--muted); cursor: pointer;
+    }
+    .s-win-pill:hover { border-color: var(--accent); color: var(--text); }
+    .s-win-pill.active { background: var(--bg-active); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+    .win-bar {
+      padding: 4px 10px; background: var(--bg); border-bottom: 1px solid var(--border);
+      display: none; align-items: center; gap: 5px; flex-wrap: wrap; font-family: var(--mono); font-size: 11px;
+    }
+    .win-tab {
+      display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px;
+      border-radius: 5px; border: 1px solid var(--border); background: var(--bg-panel);
+      color: var(--muted); cursor: pointer;
+    }
+    .win-tab:hover { color: var(--text); border-color: var(--muted); }
+    .win-tab.active { background: var(--bg-active); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+    .win-close { background: transparent; border: none; padding: 0 2px; color: var(--muted); font-size: 11px; line-height: 1; }
+    .win-close:hover { color: var(--exited); background: transparent; }
     .pin-btn {
       background: transparent; border: none; padding: 0 2px; margin: 0; font-size: 13px; line-height: 1;
       color: var(--muted); opacity: .28; flex-shrink: 0;
@@ -349,10 +369,10 @@
 <div class="app">
   <header>
     <button id="btnToggleSidebar" title="Toggle sidebar (Alt+Shift+S)">☰</button>
-    <span class="brand">cac</span>
+    <span class="brand" title="ntmux is Not tmux (actually, it is tmux)">ntmux</span>
     <div class="pill-group" id="statusCounts"></div>
     <div class="spacer"></div>
-    <select id="themeSelect" class="hide-sm" title="Theme (~/.config/cac/themes/*.json)" style="padding:3px 6px;"></select>
+    <select id="themeSelect" class="hide-sm" title="Theme (~/.config/ntmux/themes/*.json)" style="padding:3px 6px;"></select>
     <button id="btnPalette" class="hide-sm" title="Command palette (Alt+K)">⌘K</button>
     <button id="btnNotify" title="Toggle desktop notifications">🔕</button>
     <button id="btnViewFocus" class="active-tab">Terminal</button>
@@ -399,6 +419,9 @@
           <span class="term-note" id="activeNote" style="display:none;" title="Click to edit note"></span>
           <span class="term-sub" id="activeSub"></span>
           <div class="spacer"></div>
+          <button id="btnNewWin" title="New native tmux window (Ctrl-b c)">+Win</button>
+          <button id="btnSplitH" title="Split tmux pane side-by-side (Ctrl-b %)">Split ⬌</button>
+          <button id="btnSplitV" title="Split tmux pane top/bottom (Ctrl-b &quot;)">Split ⬍</button>
           <button id="btnReader" title="Toggle KaTeX Math & Graphics Reader (Alt+M)">∑ Render</button>
           <button id="btnTags" title="Edit persistent multi-tags">Tags</button>
           <button id="btnProject" title="Set persistent project label">Project</button>
@@ -412,6 +435,7 @@
           <button id="btnRestart" title="Restart pane">Restart</button>
           <button id="btnKill" class="danger" title="Kill session">Kill</button>
         </div>
+        <div class="win-bar" id="winBar"></div>
 
         <div class="body-row">
           <div class="panes-container" id="panesContainer">
@@ -435,9 +459,9 @@
             </div>
 
             <div id="emptyState" class="empty-state">
-              <div style="font-size:15px;color:var(--text);font-weight:600;">No session selected</div>
-              <div>Click a session on the left, press <strong>Alt+K</strong>, or launch from any terminal:</div>
-              <div><code>cac new</code> &nbsp; <code>cac new claude</code> &nbsp; <code>cac new codex</code> &nbsp; <code>cac new agy</code></div>
+              <div style="font-size:15px;color:var(--text);font-weight:600;">ntmux is Not tmux (actually, it is tmux)</div>
+              <div>Click a session on the left, press <strong>Alt+K</strong>, or start one in any terminal:</div>
+              <div><code>tmux new -s mytask</code> &nbsp; or &nbsp; click <strong>+ New</strong></div>
             </div>
           </div>
 
@@ -707,9 +731,9 @@
   function updateDocumentTitle() {
     const waiting = state.sessions.filter((s) => s.status === 'waiting').length;
     const cur = selectedId();
-    if (waiting > 0) document.title = `(${waiting} waiting) cac`;
-    else if (cur) document.title = `${cur} — cac`;
-    else document.title = 'cac — Coding Agent Console';
+    if (waiting > 0) document.title = `(${waiting} waiting) ntmux`;
+    else if (cur) document.title = `${cur} — ntmux`;
+    else document.title = 'ntmux — ntmux is Not tmux';
   }
 
   function updateNotifyButton() {
@@ -852,6 +876,14 @@
     const tagsHTML = (s.tags && s.tags.length)
       ? `<div class="s-mini-tags">${s.tags.slice(0, 4).map((t) => `<span class="s-mini-tag">#${escHTML(t)}</span>`).join('')}</div>`
       : '';
+    const wins = s.windows || [];
+    const totalPanes = wins.reduce((acc, w) => acc + (w.panes ? w.panes.length : 1), 0);
+    const winsHTML = (wins.length > 1 || totalPanes > 1)
+      ? `<div class="s-windows">${wins.map((w) => {
+          const pCnt = (w.panes && w.panes.length > 1) ? `·${w.panes.length}p` : '';
+          return `<span class="s-win-pill ${w.active ? 'active' : ''}" data-win-sess="${escHTML(s.id)}" data-win-idx="${w.index}" title="Switch to tmux window ${w.index}: ${escHTML(w.name)}">${w.index}:${escHTML(w.name)}${pCnt}</span>`;
+        }).join('')}</div>`
+      : '';
     const subLine = s.note
       ? `<div class="s-tail note">${escHTML(s.note)}</div>`
       : `<div class="s-tail">${tail ? escHTML(tail) : '&nbsp;'}</div>`;
@@ -870,6 +902,7 @@
           <span style="margin-left:auto;">${formatAge(s.idle_seconds)}</span>
         </div>
         ${tagsHTML}
+        ${winsHTML}
         ${subLine}
       </div>
     `;
@@ -950,6 +983,19 @@
           } catch (err) { showToast(err.message); }
         });
       });
+      container.querySelectorAll('.s-win-pill').forEach((wp) => {
+        wp.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          const sid = wp.dataset.winSess;
+          const widx = wp.dataset.winIdx;
+          try {
+            await api(`/api/sessions/${encodeURIComponent(sid)}/windows/${encodeURIComponent(widx)}/select`, { method: 'POST' });
+            if (state.view === 'grid' || state.view === 'dash') setView('focus');
+            selectSessionInPane(state.activePaneIdx, sid);
+            await refreshSessions();
+          } catch (err) { showToast(err.message); }
+        });
+      });
       container.querySelectorAll('.session-item').forEach((el) => {
         el.addEventListener('click', () => {
           if (state.view === 'grid' || state.view === 'dash') setView('focus');
@@ -1006,6 +1052,79 @@
     }
     const subParts = [s.project ? `[${s.project}]` : '', s.git_branch ? `⎇ ${s.git_branch}` : '', s.status];
     $('activeSub').textContent = subParts.filter(Boolean).join(' · ');
+
+    // Native tmux windows & panes bar (shown when session has >1 window or >1 pane)
+    const wb = $('winBar');
+    const wins = s.windows || [];
+    const activeWin = wins.find((w) => w.active) || wins[0];
+    const totalPanes = wins.reduce((acc, w) => acc + (w.panes ? w.panes.length : 1), 0);
+    if (wins.length > 1 || totalPanes > 1) {
+      wb.style.display = 'flex';
+      const winTabs = wins.map((w) => {
+        const pBadge = (w.panes && w.panes.length > 1) ? ` (${w.panes.length}p)` : '';
+        const closeBtn = wins.length > 1 ? `<button class="win-close" data-kill-win="${w.index}" title="Close window">×</button>` : '';
+        return `<span class="win-tab ${w.active ? 'active' : ''}" data-sel-win="${w.index}" title="Click to select, double-click to rename">${w.index}: ${escHTML(w.name)}${pBadge}${closeBtn}</span>`;
+      }).join('');
+      const panePills = (activeWin && activeWin.panes && activeWin.panes.length > 1)
+        ? `<span style="color:var(--muted);margin-left:8px;">Panes:</span>` + activeWin.panes.map((p) =>
+            `<span class="win-tab ${p.active ? 'active' : ''}" data-sel-pane="${escHTML(p.id)}" title="Focus pane ${escHTML(p.id)} (${escHTML(p.command)})">${p.index}:${escHTML(p.command)}<button class="win-close" data-kill-pane="${escHTML(p.id)}" title="Close pane">×</button></span>`
+          ).join('')
+        : '';
+      const html = `<span style="color:var(--muted);">Windows:</span>${winTabs}${panePills}`;
+      if (wb.innerHTML !== html) {
+        wb.innerHTML = html;
+        wb.querySelectorAll('[data-sel-win]').forEach((el) => {
+          el.addEventListener('click', async () => {
+            try {
+              await api(`/api/sessions/${encodeURIComponent(s.id)}/windows/${el.dataset.selWin}/select`, { method: 'POST' });
+              await refreshSessions();
+              if (activePane().term) activePane().term.focus();
+            } catch (err) { showToast(err.message); }
+          });
+          el.addEventListener('dblclick', async () => {
+            const nn = prompt('Rename tmux window:');
+            if (!nn || !nn.trim()) return;
+            try {
+              await api(`/api/sessions/${encodeURIComponent(s.id)}/windows/${el.dataset.selWin}/rename`, {
+                method: 'POST', body: JSON.stringify({ name: nn.trim() }),
+              });
+              await refreshSessions();
+            } catch (err) { showToast(err.message); }
+          });
+        });
+        wb.querySelectorAll('[data-kill-win]').forEach((btn) => {
+          btn.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            if (!confirm(`Close tmux window ${btn.dataset.killWin}?`)) return;
+            try {
+              await api(`/api/sessions/${encodeURIComponent(s.id)}/windows/${btn.dataset.killWin}`, { method: 'DELETE' });
+              await refreshSessions();
+            } catch (err) { showToast(err.message); }
+          });
+        });
+        wb.querySelectorAll('[data-sel-pane]').forEach((el) => {
+          el.addEventListener('click', async () => {
+            try {
+              await api(`/api/sessions/${encodeURIComponent(s.id)}/panes/${encodeURIComponent(el.dataset.selPane)}/select`, { method: 'POST' });
+              await refreshSessions();
+              if (activePane().term) activePane().term.focus();
+            } catch (err) { showToast(err.message); }
+          });
+        });
+        wb.querySelectorAll('[data-kill-pane]').forEach((btn) => {
+          btn.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            if (!confirm(`Close tmux pane ${btn.dataset.killPane}?`)) return;
+            try {
+              await api(`/api/sessions/${encodeURIComponent(s.id)}/panes/${encodeURIComponent(btn.dataset.killPane)}`, { method: 'DELETE' });
+              await refreshSessions();
+            } catch (err) { showToast(err.message); }
+          });
+        });
+      }
+    } else {
+      wb.style.display = 'none';
+    }
     updateDocumentTitle();
   }
 
@@ -1878,6 +1997,33 @@
     });
   });
 
+  $('btnNewWin').addEventListener('click', async () => {
+    const id = selectedId();
+    if (!id) return;
+    try {
+      await api(`/api/sessions/${encodeURIComponent(id)}/windows`, { method: 'POST', body: JSON.stringify({}) });
+      await refreshSessions();
+      if (activePane().term) activePane().term.focus();
+    } catch (err) { showToast(err.message); }
+  });
+  $('btnSplitH').addEventListener('click', async () => {
+    const id = selectedId();
+    if (!id) return;
+    try {
+      await api(`/api/sessions/${encodeURIComponent(id)}/split`, { method: 'POST', body: JSON.stringify({ direction: 'h' }) });
+      await refreshSessions();
+      if (activePane().term) activePane().term.focus();
+    } catch (err) { showToast(err.message); }
+  });
+  $('btnSplitV').addEventListener('click', async () => {
+    const id = selectedId();
+    if (!id) return;
+    try {
+      await api(`/api/sessions/${encodeURIComponent(id)}/split`, { method: 'POST', body: JSON.stringify({ direction: 'v' }) });
+      await refreshSessions();
+      if (activePane().term) activePane().term.focus();
+    } catch (err) { showToast(err.message); }
+  });
   $('btnTags').addEventListener('click', editActiveTags);
   $('btnProject').addEventListener('click', editActiveProject);
   $('btnNote').addEventListener('click', editActiveNote);
@@ -1910,9 +2056,10 @@
   $('btnCopyAttach').addEventListener('click', async () => {
     const s = state.sessions.find((x) => x.id === selectedId());
     if (!s) return;
+    const tmuxCmd = (state.socketName && state.socketName !== 'default') ? `tmux -L ${state.socketName}` : 'tmux';
     const cmd = s.host === 'local'
-      ? `tmux -L ${state.socketName} attach -t ${s.name}`
-      : `ssh -t ${s.host} 'tmux -L ${state.socketName} attach -t ${s.name}'`;
+      ? `${tmuxCmd} attach -t ${s.name}`
+      : `ssh -t ${s.host} '${tmuxCmd} attach -t ${s.name}'`;
     try { await navigator.clipboard.writeText(cmd); showToast(`Copied: ${cmd}`); }
     catch { showToast(cmd); }
   });

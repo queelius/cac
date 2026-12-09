@@ -15,8 +15,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/queelius/cac/internal/config"
-	"github.com/queelius/cac/internal/meta"
+	"github.com/queelius/ntmux/internal/config"
+	"github.com/queelius/ntmux/internal/meta"
 )
 
 const fieldSep = "\x1f"
@@ -80,7 +80,29 @@ func SanitizeName(s string) string {
 	return res
 }
 
-// Session represents a live (or remain-on-exit) tmux session managed by cac.
+// Pane represents one native tmux pane inside a window.
+type Pane struct {
+	ID       string `json:"id"` // tmux pane_id e.g. "%0"
+	Index    int    `json:"index"`
+	Active   bool   `json:"active"`
+	Command  string `json:"command"`
+	Cwd      string `json:"cwd"`
+	Title    string `json:"title,omitempty"`
+	Dead     bool   `json:"dead,omitempty"`
+	ExitCode int    `json:"exit_code,omitempty"`
+	Width    int    `json:"width"`
+	Height   int    `json:"height"`
+}
+
+// Window represents one native tmux window inside a session.
+type Window struct {
+	Index  int    `json:"index"`
+	Name   string `json:"name"`
+	Active bool   `json:"active"`
+	Panes  []Pane `json:"panes"`
+}
+
+// Session represents a live tmux session with its native windows and panes.
 type Session struct {
 	ID             string   `json:"id"`
 	Name           string   `json:"name"`
@@ -106,6 +128,7 @@ type Session struct {
 	Width          int      `json:"width"`
 	Height         int      `json:"height"`
 	Tail           []string `json:"tail,omitempty"`
+	Windows        []Window `json:"windows,omitempty"`
 }
 
 // HostError records an unreachable remote host during multi-host listing.
@@ -118,7 +141,7 @@ type HostError struct {
 type NewOptions struct {
 	Name   string
 	Host   string
-	Agent  string // preset name or label (e.g. "claude", "codex", "agy", "shell")
+	Agent  string
 	Cwd    string
 	Cmd    []string
 	Env    map[string]string
@@ -164,37 +187,42 @@ func (c *Client) EnsureTmuxConf() (string, error) {
 	return path, nil
 }
 
-// ListSessions lists all sessions on a single host ("local" or SSH host name).
-// If includeScreen is true, it captures recent lines to compute richer status and Tail previews.
+// ListSessions lists all sessions (with their full native windows & panes tree) on a single host.
 func (c *Client) ListSessions(ctx context.Context, host string, includeScreen bool) ([]Session, error) {
 	if isLocal(host) {
 		host = "local"
 	}
 
 	format := strings.Join([]string{
-		"#{session_name}",
-		"#{pane_id}",
-		"#{pane_current_path}",
-		"#{pane_current_command}",
-		"#{pane_dead}",
-		"#{pane_dead_status}",
-		"#{session_created}",
-		"#{session_activity}",
-		"#{session_attached}",
-		"#{@cac_agent}",
-		"#{@cac_status}",
-		"#{@cac_status_ts}",
-		"#{@cac_cmd}",
-		"#{@cac_note}",
-		"#{@cac_pinned}",
-		"#{@cac_project}",
-		"#{@cac_tags}",
-		"#{@cac_remote_url}",
-		"#{pane_width}",
-		"#{pane_height}",
+		"#{session_name}",         // 0
+		"#{window_index}",         // 1
+		"#{window_name}",          // 2
+		"#{window_active}",        // 3
+		"#{pane_id}",              // 4
+		"#{pane_index}",           // 5
+		"#{pane_active}",          // 6
+		"#{pane_title}",           // 7
+		"#{pane_current_path}",    // 8
+		"#{pane_current_command}", // 9
+		"#{pane_dead}",            // 10
+		"#{pane_dead_status}",     // 11
+		"#{session_created}",      // 12
+		"#{session_activity}",     // 13
+		"#{session_attached}",     // 14
+		"#{@ntmux_agent}",         // 15
+		"#{@ntmux_status}",        // 16
+		"#{@ntmux_status_ts}",     // 17
+		"#{@ntmux_cmd}",           // 18
+		"#{@ntmux_note}",          // 19
+		"#{@ntmux_pinned}",        // 20
+		"#{@ntmux_project}",       // 21
+		"#{@ntmux_tags}",          // 22
+		"#{@ntmux_remote_url}",    // 23
+		"#{pane_width}",           // 24
+		"#{pane_height}",          // 25
 	}, fieldSep)
 
-	stdout, stderr, err := c.Runner.Run(ctx, host, nil, "list-panes", "-a", "-f", "#{&&:#{window_active},#{pane_active}}", "-F", format)
+	stdout, stderr, err := c.Runner.Run(ctx, host, nil, "list-panes", "-a", "-F", format)
 	if err != nil {
 		if isNoServerErr(stderr) || isNoServerErr(err.Error()) {
 			return []Session{}, nil
@@ -204,85 +232,153 @@ func (c *Client) ListSessions(ctx context.Context, host string, includeScreen bo
 
 	now := c.Now()
 	nowSec := now.Unix()
-	seen := make(map[string]bool)
-	var sessions []Session
 
 	type hookInfo struct {
 		status string
 		ts     int64
 	}
-	hooks := make(map[string]hookInfo)
+	type sessBuilder struct {
+		sess       Session
+		hasPrimary bool
+		windows    map[int]*Window
+		hook       hookInfo
+	}
+
+	builders := make(map[string]*sessBuilder)
+	order := make([]string, 0)
 
 	for _, line := range strings.Split(strings.TrimRight(stdout, "\n"), "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
 		parts := strings.Split(line, fieldSep)
-		if len(parts) < 20 {
+		if len(parts) < 26 {
 			continue
 		}
+
 		name := parts[0]
-		if seen[name] {
-			continue
-		}
-		seen[name] = true
+		winIdx, _ := strconv.Atoi(parts[1])
+		winName := parts[2]
+		winActive := parts[3] == "1"
+		paneID := parts[4]
+		paneIdx, _ := strconv.Atoi(parts[5])
+		paneActive := parts[6] == "1"
+		paneTitle := parts[7]
+		cwd := parts[8]
+		cmd := parts[9]
+		dead := parts[10] == "1"
+		exitCode, _ := strconv.Atoi(parts[11])
+		created, _ := strconv.ParseInt(parts[12], 10, 64)
+		activity, _ := strconv.ParseInt(parts[13], 10, 64)
+		attached, _ := strconv.Atoi(parts[14])
+		agentOpt := parts[15]
+		hookStatus := parts[16]
+		hookTS, _ := strconv.ParseInt(parts[17], 10, 64)
+		launchCmd := parts[18]
+		note := parts[19]
+		pinned := parts[20] == "1" || parts[20] == "true"
+		tmuxProject := strings.TrimSpace(parts[21])
+		tmuxTags := meta.ParseTagCSV(parts[22])
+		remoteURL := strings.TrimSpace(parts[23])
+		width, _ := strconv.Atoi(parts[24])
+		height, _ := strconv.Atoi(parts[25])
 
-		dead := parts[4] == "1"
-		exitCode, _ := strconv.Atoi(parts[5])
-		created, _ := strconv.ParseInt(parts[6], 10, 64)
-		activity, _ := strconv.ParseInt(parts[7], 10, 64)
-		attached, _ := strconv.Atoi(parts[8])
-		agent := parts[9]
-		if agent == "" || agent == "shell" {
-			agent = parts[3] // dynamically track active foreground command (e.g. claude, codex, agy)
-		}
-		hookStatus := parts[10]
-		hookTS, _ := strconv.ParseInt(parts[11], 10, 64)
-		launchCmd := parts[12]
-		note := parts[13]
-		pinned := parts[14] == "1" || parts[14] == "true"
-		tmuxProject := strings.TrimSpace(parts[15])
-		tmuxTags := meta.ParseTagCSV(parts[16])
-		remoteURL := strings.TrimSpace(parts[17])
-		width, _ := strconv.Atoi(parts[18])
-		height, _ := strconv.Atoi(parts[19])
-
-		idleSec := int64(0)
-		if activity > 0 && nowSec >= activity {
-			idleSec = nowSec - activity
+		pane := Pane{
+			ID:       paneID,
+			Index:    paneIdx,
+			Active:   paneActive,
+			Command:  cmd,
+			Cwd:      cwd,
+			Title:    paneTitle,
+			Dead:     dead,
+			ExitCode: exitCode,
+			Width:    width,
+			Height:   height,
 		}
 
-		ref := SessionRef{Name: name, Host: host}
-		proj := tmuxProject
-		tags := tmuxTags
-		if c.Meta != nil {
-			proj, tags = c.Meta.Lookup(ref.String(), parts[2], tmuxProject, tmuxTags)
+		b, ok := builders[name]
+		if !ok {
+			idleSec := int64(0)
+			if activity > 0 && nowSec >= activity {
+				idleSec = nowSec - activity
+			}
+			ref := SessionRef{Name: name, Host: host}
+			proj := tmuxProject
+			tags := tmuxTags
+			if c.Meta != nil {
+				proj, tags = c.Meta.Lookup(ref.String(), cwd, tmuxProject, tmuxTags)
+			}
+			b = &sessBuilder{
+				sess: Session{
+					ID:             ref.String(),
+					Name:           name,
+					Host:           host,
+					LaunchCmd:      launchCmd,
+					Project:        proj,
+					Tags:           tags,
+					Note:           note,
+					RemoteURL:      remoteURL,
+					Pinned:         pinned,
+					Attached:       attached,
+					CreatedAt:      created,
+					LastActivityAt: activity,
+					IdleSeconds:    idleSec,
+				},
+				windows: map[int]*Window{},
+				hook:    hookInfo{status: hookStatus, ts: hookTS},
+			}
+			builders[name] = b
+			order = append(order, name)
 		}
-		s := Session{
-			ID:             ref.String(),
-			Name:           name,
-			Host:           host,
-			Agent:          agent,
-			Command:        parts[3],
-			LaunchCmd:      launchCmd,
-			Cwd:            parts[2],
-			Project:        proj,
-			Tags:           tags,
-			Note:           note,
-			RemoteURL:      remoteURL,
-			Pinned:         pinned,
-			PaneID:         parts[1],
-			Dead:           dead,
-			ExitCode:       exitCode,
-			Attached:       attached,
-			CreatedAt:      created,
-			LastActivityAt: activity,
-			IdleSeconds:    idleSec,
-			Width:          width,
-			Height:         height,
+
+		w, wok := b.windows[winIdx]
+		if !wok {
+			w = &Window{Index: winIdx, Name: winName, Active: winActive}
+			b.windows[winIdx] = w
 		}
-		hooks[name] = hookInfo{status: hookStatus, ts: hookTS}
-		sessions = append(sessions, s)
+		w.Panes = append(w.Panes, pane)
+
+		// Populate session's active pane summary from the active window's active pane (or first pane fallback).
+		if (!b.hasPrimary) || (winActive && paneActive) {
+			agent := agentOpt
+			if agent == "" || agent == "shell" {
+				agent = cmd
+			}
+			b.sess.Agent = agent
+			b.sess.Command = cmd
+			b.sess.Cwd = cwd
+			b.sess.PaneID = paneID
+			b.sess.Dead = dead
+			b.sess.ExitCode = exitCode
+			b.sess.Width = width
+			b.sess.Height = height
+			if c.Meta != nil {
+				proj, tags := c.Meta.Lookup(b.sess.ID, cwd, tmuxProject, tmuxTags)
+				b.sess.Project = proj
+				b.sess.Tags = tags
+			}
+			if winActive && paneActive {
+				b.hasPrimary = true
+			}
+		}
+	}
+
+	sessions := make([]Session, 0, len(order))
+	hooks := make(map[string]hookInfo, len(order))
+	for _, name := range order {
+		b := builders[name]
+		winKeys := make([]int, 0, len(b.windows))
+		for k := range b.windows {
+			winKeys = append(winKeys, k)
+		}
+		sort.Ints(winKeys)
+		for _, wk := range winKeys {
+			w := b.windows[wk]
+			sort.Slice(w.Panes, func(i, j int) bool { return w.Panes[i].Index < w.Panes[j].Index })
+			b.sess.Windows = append(b.sess.Windows, *w)
+		}
+		hooks[name] = b.hook
+		sessions = append(sessions, b.sess)
 	}
 
 	if len(sessions) > 0 {
@@ -318,7 +414,7 @@ func (c *Client) ListSessions(ctx context.Context, host string, includeScreen bo
 						sessions[idx].Tail = TailPreview(screen, 4)
 						if u := DetectRemoteURL(screen); u != "" && u != sessions[idx].RemoteURL {
 							sessions[idx].RemoteURL = u
-							_ = c.SetOption(ctx, ref, "@cac_remote_url", u)
+							_ = c.SetOption(ctx, ref, "@ntmux_remote_url", u)
 						}
 					} else {
 						sessions[idx].Status = ClassifyStatus(sessions[idx].Dead, hi.status, hi.ts, sessions[idx].LastActivityAt, "", now)
@@ -368,7 +464,7 @@ func (c *Client) ListAllHosts(ctx context.Context, includeScreen bool) ([]Sessio
 	return all, hostErrs
 }
 
-// GetSession returns one session with its live classified status and tail.
+// GetSession returns one session with its live classified status, windows, panes, and tail.
 func (c *Client) GetSession(ctx context.Context, ref SessionRef) (*Session, error) {
 	ref = ref.Normalized()
 	list, err := c.ListSessions(ctx, ref.Host, true)
@@ -383,7 +479,7 @@ func (c *Client) GetSession(ctx context.Context, ref SessionRef) (*Session, erro
 	return nil, fmt.Errorf("session %q not found", ref.String())
 }
 
-// NewSession spawns a new detached tmux session with cac metadata.
+// NewSession spawns a new detached tmux session.
 func (c *Client) NewSession(ctx context.Context, opts NewOptions) (*Session, error) {
 	host := opts.Host
 	if isLocal(host) {
@@ -414,7 +510,6 @@ func (c *Client) NewSession(ctx context.Context, opts NewOptions) (*Session, err
 		name = SanitizeName(name)
 	}
 
-	// Ensure name uniqueness on target host
 	existing, _ := c.ListSessions(ctx, host, false)
 	used := make(map[string]bool, len(existing))
 	for _, s := range existing {
@@ -452,12 +547,11 @@ func (c *Client) NewSession(ctx context.Context, opts NewOptions) (*Session, err
 	for k, v := range opts.Env {
 		args = append(args, "-e", k+"="+v)
 	}
-	args = append(args, "-e", "CAC_SESSION="+SessionRef{Name: name, Host: host}.String())
+	args = append(args, "-e", "NTMUX_SESSION="+SessionRef{Name: name, Host: host}.String())
 
 	launchCmdStr := ""
 	if len(opts.Cmd) > 0 {
 		launchCmdStr = joinShellQuoted(opts.Cmd)
-		// Run via shell command string so PATH/aliases/env behave naturally in tmux.
 		args = append(args, launchCmdStr)
 	}
 
@@ -465,22 +559,104 @@ func (c *Client) NewSession(ctx context.Context, opts NewOptions) (*Session, err
 		return nil, fmt.Errorf("create session %s on %s: %w (%s)", name, host, err, strings.TrimSpace(stderr))
 	}
 
-	// Ensure remain-on-exit is active even on remote hosts without our tmux.conf
 	_, _, _ = c.Runner.Run(ctx, host, nil, "set-option", "-t", name, "remain-on-exit", "on")
 
-	// Store metadata directly on the tmux session
 	ref := SessionRef{Name: name, Host: host}
 	if opts.Agent != "" && opts.Agent != "shell" {
-		_ = c.SetOption(ctx, ref, "@cac_agent", opts.Agent)
+		_ = c.SetOption(ctx, ref, "@ntmux_agent", opts.Agent)
 	}
 	if launchCmdStr != "" {
-		_ = c.SetOption(ctx, ref, "@cac_cmd", launchCmdStr)
+		_ = c.SetOption(ctx, ref, "@ntmux_cmd", launchCmdStr)
 	}
 	if opts.Note != "" {
-		_ = c.SetOption(ctx, ref, "@cac_note", opts.Note)
+		_ = c.SetOption(ctx, ref, "@ntmux_note", opts.Note)
 	}
 
 	return c.GetSession(ctx, ref)
+}
+
+// Native tmux window & pane operations
+
+func (c *Client) NewWindow(ctx context.Context, ref SessionRef, name, cwd string, cmd []string) error {
+	ref = ref.Normalized()
+	args := []string{"new-window", "-t", ref.Name + ":"}
+	if strings.TrimSpace(name) != "" {
+		args = append(args, "-n", strings.TrimSpace(name))
+	}
+	if strings.TrimSpace(cwd) != "" {
+		args = append(args, "-c", strings.TrimSpace(cwd))
+	}
+	if len(cmd) > 0 {
+		args = append(args, joinShellQuoted(cmd))
+	}
+	if _, stderr, err := c.Runner.Run(ctx, ref.Host, nil, args...); err != nil {
+		return fmt.Errorf("new-window in %s: %w (%s)", ref.String(), err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+func (c *Client) SelectWindow(ctx context.Context, ref SessionRef, winIndex int) error {
+	ref = ref.Normalized()
+	target := fmt.Sprintf("%s:%d", ref.Name, winIndex)
+	if _, stderr, err := c.Runner.Run(ctx, ref.Host, nil, "select-window", "-t", target); err != nil {
+		return fmt.Errorf("select-window %s: %w (%s)", target, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+func (c *Client) RenameWindow(ctx context.Context, ref SessionRef, winIndex int, newName string) error {
+	ref = ref.Normalized()
+	target := fmt.Sprintf("%s:%d", ref.Name, winIndex)
+	if _, stderr, err := c.Runner.Run(ctx, ref.Host, nil, "rename-window", "-t", target, strings.TrimSpace(newName)); err != nil {
+		return fmt.Errorf("rename-window %s: %w (%s)", target, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+func (c *Client) KillWindow(ctx context.Context, ref SessionRef, winIndex int) error {
+	ref = ref.Normalized()
+	target := fmt.Sprintf("%s:%d", ref.Name, winIndex)
+	if _, stderr, err := c.Runner.Run(ctx, ref.Host, nil, "kill-window", "-t", target); err != nil {
+		return fmt.Errorf("kill-window %s: %w (%s)", target, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+func (c *Client) SplitPane(ctx context.Context, ref SessionRef, horizontal bool, cwd string, cmd []string) error {
+	ref = ref.Normalized()
+	flag := "-v"
+	if horizontal {
+		flag = "-h"
+	}
+	args := []string{"split-window", flag, "-t", ref.Name}
+	if strings.TrimSpace(cwd) != "" {
+		args = append(args, "-c", strings.TrimSpace(cwd))
+	}
+	if len(cmd) > 0 {
+		args = append(args, joinShellQuoted(cmd))
+	}
+	if _, stderr, err := c.Runner.Run(ctx, ref.Host, nil, args...); err != nil {
+		return fmt.Errorf("split-window in %s: %w (%s)", ref.String(), err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+func (c *Client) SelectPane(ctx context.Context, ref SessionRef, paneID string) error {
+	ref = ref.Normalized()
+	// Select the containing window first so focusing a pane in an inactive window brings it into view.
+	_, _, _ = c.Runner.Run(ctx, ref.Host, nil, "select-window", "-t", paneID)
+	if _, stderr, err := c.Runner.Run(ctx, ref.Host, nil, "select-pane", "-t", paneID); err != nil {
+		return fmt.Errorf("select-pane %s: %w (%s)", paneID, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+func (c *Client) KillPane(ctx context.Context, ref SessionRef, paneID string) error {
+	ref = ref.Normalized()
+	if _, stderr, err := c.Runner.Run(ctx, ref.Host, nil, "kill-pane", "-t", paneID); err != nil {
+		return fmt.Errorf("kill-pane %s: %w (%s)", paneID, err, strings.TrimSpace(stderr))
+	}
+	return nil
 }
 
 // CapturePane reads recent lines from the session's active pane.
@@ -501,11 +677,10 @@ func (c *Client) CapturePane(ctx context.Context, ref SessionRef, lines int, ans
 }
 
 // SendText safely injects arbitrary (even multi-line) text via tmux load-buffer + paste-buffer.
-// If pressEnter is true, sends Enter after a short settle delay so TUI apps submit cleanly.
 func (c *Client) SendText(ctx context.Context, ref SessionRef, text string, pressEnter bool) error {
 	ref = ref.Normalized()
 	if text != "" {
-		bufName := "cac-" + randomHex(4)
+		bufName := "ntmux-" + randomHex(4)
 		if _, stderr, err := c.Runner.Run(ctx, ref.Host, strings.NewReader(text), "load-buffer", "-b", bufName, "-"); err != nil {
 			return fmt.Errorf("load-buffer for %s: %w (%s)", ref.String(), err, strings.TrimSpace(stderr))
 		}
@@ -564,14 +739,14 @@ func (c *Client) RenameSession(ctx context.Context, ref SessionRef, newName stri
 		return nil, fmt.Errorf("rename %s to %s: %w (%s)", ref.String(), clean, err, strings.TrimSpace(stderr))
 	}
 	newRef := SessionRef{Name: clean, Host: ref.Host}
-	_, _, _ = c.Runner.Run(ctx, ref.Host, nil, "set-environment", "-t", clean, "CAC_SESSION", newRef.String())
+	_, _, _ = c.Runner.Run(ctx, ref.Host, nil, "set-environment", "-t", clean, "NTMUX_SESSION", newRef.String())
 	if c.Meta != nil {
 		_ = c.Meta.RenameSession(ref.String(), newRef.String())
 	}
 	return c.GetSession(ctx, newRef)
 }
 
-// SetOption sets a tmux session user option (e.g. @cac_status, @cac_note).
+// SetOption sets a tmux session user option.
 func (c *Client) SetOption(ctx context.Context, ref SessionRef, key, value string) error {
 	ref = ref.Normalized()
 	if _, stderr, err := c.Runner.Run(ctx, ref.Host, nil, "set-option", "-t", ref.Name, key, value); err != nil {
@@ -580,33 +755,33 @@ func (c *Client) SetOption(ctx context.Context, ref SessionRef, key, value strin
 	return nil
 }
 
-// SetStatus records an explicit status hook on a session (e.g., called from Claude Code hooks).
+// SetStatus records an explicit status hook on a session.
 func (c *Client) SetStatus(ctx context.Context, ref SessionRef, status Status) error {
-	if err := c.SetOption(ctx, ref, "@cac_status", string(status)); err != nil {
+	if err := c.SetOption(ctx, ref, "@ntmux_status", string(status)); err != nil {
 		return err
 	}
-	return c.SetOption(ctx, ref, "@cac_status_ts", strconv.FormatInt(c.Now().Unix(), 10))
+	return c.SetOption(ctx, ref, "@ntmux_status_ts", strconv.FormatInt(c.Now().Unix(), 10))
 }
 
-// SetPinned pins or unpins a session via the @cac_pinned tmux option.
+// SetPinned pins or unpins a session via @ntmux_pinned.
 func (c *Client) SetPinned(ctx context.Context, ref SessionRef, pinned bool) error {
 	val := "0"
 	if pinned {
 		val = "1"
 	}
-	return c.SetOption(ctx, ref, "@cac_pinned", val)
+	return c.SetOption(ctx, ref, "@ntmux_pinned", val)
 }
 
-// SetNote sets or clears the @cac_note user option on a session.
+// SetNote sets or clears the @ntmux_note user option on a session.
 func (c *Client) SetNote(ctx context.Context, ref SessionRef, note string) error {
-	return c.SetOption(ctx, ref, "@cac_note", strings.TrimSpace(note))
+	return c.SetOption(ctx, ref, "@ntmux_note", strings.TrimSpace(note))
 }
 
 // SetProject sets a persistent project label on the session and its directory.
 func (c *Client) SetProject(ctx context.Context, ref SessionRef, project string) error {
 	ref = ref.Normalized()
 	project = strings.TrimSpace(project)
-	if err := c.SetOption(ctx, ref, "@cac_project", project); err != nil {
+	if err := c.SetOption(ctx, ref, "@ntmux_project", project); err != nil {
 		return err
 	}
 	if c.Meta != nil {
@@ -623,7 +798,7 @@ func (c *Client) SetProject(ctx context.Context, ref SessionRef, project string)
 func (c *Client) SetTags(ctx context.Context, ref SessionRef, tags []string) ([]string, error) {
 	ref = ref.Normalized()
 	clean := meta.NormalizeTags(tags)
-	if err := c.SetOption(ctx, ref, "@cac_tags", strings.Join(clean, ",")); err != nil {
+	if err := c.SetOption(ctx, ref, "@ntmux_tags", strings.Join(clean, ",")); err != nil {
 		return nil, err
 	}
 	if c.Meta != nil {
@@ -644,7 +819,7 @@ func (c *Client) AddTags(ctx context.Context, ref SessionRef, tags []string) ([]
 		return nil, err
 	}
 	merged := meta.NormalizeTags(append(append([]string{}, sess.Tags...), tags...))
-	if err := c.SetOption(ctx, ref, "@cac_tags", strings.Join(merged, ",")); err != nil {
+	if err := c.SetOption(ctx, ref, "@ntmux_tags", strings.Join(merged, ",")); err != nil {
 		return nil, err
 	}
 	if c.Meta != nil {
@@ -670,7 +845,7 @@ func (c *Client) RemoveTags(ctx context.Context, ref SessionRef, tags []string) 
 			kept = append(kept, t)
 		}
 	}
-	if err := c.SetOption(ctx, ref, "@cac_tags", strings.Join(kept, ",")); err != nil {
+	if err := c.SetOption(ctx, ref, "@ntmux_tags", strings.Join(kept, ",")); err != nil {
 		return nil, err
 	}
 	if c.Meta != nil {
@@ -712,8 +887,6 @@ func (c *Client) WaitForStatus(ctx context.Context, ref SessionRef, targets []St
 }
 
 func sortSessions(sessions []Session) {
-	// Stable, predictable ordering: pinned first, then local before remote, then alphabetical by name.
-	// Sessions never jump around under the user's cursor when status changes.
 	sort.Slice(sessions, func(i, j int) bool {
 		if sessions[i].Pinned != sessions[j].Pinned {
 			return sessions[i].Pinned
@@ -744,20 +917,41 @@ func randomHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
+type gitCacheEntry struct {
+	branch   string
+	topLevel string
+	at       time.Time
+}
+
+var (
+	gitCacheMu sync.Mutex
+	gitCache   = map[string]gitCacheEntry{}
+)
+
 func detectGitInfo(dir string) (branch string, topLevel string) {
+	gitCacheMu.Lock()
+	if e, ok := gitCache[dir]; ok && time.Since(e.at) < 30*time.Second {
+		gitCacheMu.Unlock()
+		return e.branch, e.topLevel
+	}
+	gitCacheMu.Unlock()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--abbrev-ref", "HEAD", "--show-toplevel")
 	out, err := cmd.Output()
-	if err != nil {
-		return "", ""
+	if err == nil {
+		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+		if len(lines) >= 1 {
+			branch = strings.TrimSpace(lines[0])
+		}
+		if len(lines) >= 2 {
+			topLevel = strings.TrimSpace(lines[1])
+		}
 	}
-	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-	if len(lines) >= 1 {
-		branch = strings.TrimSpace(lines[0])
-	}
-	if len(lines) >= 2 {
-		topLevel = strings.TrimSpace(lines[1])
-	}
+
+	gitCacheMu.Lock()
+	gitCache[dir] = gitCacheEntry{branch: branch, topLevel: topLevel, at: time.Now()}
+	gitCacheMu.Unlock()
 	return branch, topLevel
 }

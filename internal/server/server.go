@@ -14,12 +14,13 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/queelius/cac/internal/config"
-	"github.com/queelius/cac/internal/omni"
-	"github.com/queelius/cac/internal/themes"
-	"github.com/queelius/cac/internal/tmux"
+	"github.com/queelius/ntmux/internal/config"
+	"github.com/queelius/ntmux/internal/omni"
+	"github.com/queelius/ntmux/internal/themes"
+	"github.com/queelius/ntmux/internal/tmux"
 )
 
 //go:embed web/index.html
@@ -35,6 +36,35 @@ type Server struct {
 	Cfg    *config.Config
 	Client *tmux.Client
 	mux    *http.ServeMux
+
+	snapMu      sync.Mutex
+	snapAt      time.Time
+	snapPayload string
+}
+
+func (s *Server) snapshotJSON(ctx context.Context) string {
+	s.snapMu.Lock()
+	if s.snapPayload != "" && time.Since(s.snapAt) < 1800*time.Millisecond {
+		p := s.snapPayload
+		s.snapMu.Unlock()
+		return p
+	}
+	s.snapMu.Unlock()
+
+	sessions, hostErrs := s.Client.ListAllHosts(ctx, true)
+	raw, err := json.Marshal(map[string]any{
+		"sessions":    nonNilSessions(sessions),
+		"host_errors": nonNilHostErrors(hostErrs),
+	})
+	if err != nil {
+		return ""
+	}
+	p := string(raw)
+	s.snapMu.Lock()
+	s.snapPayload = p
+	s.snapAt = time.Now()
+	s.snapMu.Unlock()
+	return p
 }
 
 func New(cfg *config.Config, client *tmux.Client) *Server {
@@ -75,6 +105,16 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/sessions/{id}/project", s.withAuth(s.handleProject))
 	s.mux.HandleFunc("POST /api/sessions/{id}/status", s.withAuth(s.handleSetStatus))
 	s.mux.HandleFunc("DELETE /api/sessions/{id}", s.withAuth(s.handleDeleteSession))
+
+	// Native tmux windows & panes
+	s.mux.HandleFunc("POST /api/sessions/{id}/windows", s.withAuth(s.handleNewWindow))
+	s.mux.HandleFunc("POST /api/sessions/{id}/windows/{win}/select", s.withAuth(s.handleSelectWindow))
+	s.mux.HandleFunc("POST /api/sessions/{id}/windows/{win}/rename", s.withAuth(s.handleRenameWindow))
+	s.mux.HandleFunc("DELETE /api/sessions/{id}/windows/{win}", s.withAuth(s.handleKillWindow))
+	s.mux.HandleFunc("POST /api/sessions/{id}/split", s.withAuth(s.handleSplitPane))
+	s.mux.HandleFunc("POST /api/sessions/{id}/panes/{pane}/select", s.withAuth(s.handleSelectPane))
+	s.mux.HandleFunc("DELETE /api/sessions/{id}/panes/{pane}", s.withAuth(s.handleKillPane))
+
 	s.mux.HandleFunc("POST /api/omni", s.withAuth(s.handleLaunchOmni))
 	s.mux.HandleFunc("POST /api/upload", s.withAuth(s.handleUpload))
 	s.mux.HandleFunc("GET /api/file", s.withAuth(s.handleServeImageFile))
@@ -491,6 +531,131 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": ref.String()})
 }
 
+func (s *Server) invalidateSnapshot() {
+	s.snapMu.Lock()
+	s.snapAt = time.Time{}
+	s.snapMu.Unlock()
+}
+
+func (s *Server) handleNewWindow(w http.ResponseWriter, r *http.Request) {
+	ref := tmux.ParseRef(r.PathValue("id"))
+	var req struct {
+		Name string   `json:"name"`
+		Cwd  string   `json:"cwd"`
+		Cmd  []string `json:"cmd"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&req)
+	}
+	if err := s.Client.NewWindow(r.Context(), ref, req.Name, req.Cwd, req.Cmd); err != nil {
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.invalidateSnapshot()
+	sess, _ := s.Client.GetSession(r.Context(), ref)
+	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "session": sess})
+}
+
+func (s *Server) handleSelectWindow(w http.ResponseWriter, r *http.Request) {
+	ref := tmux.ParseRef(r.PathValue("id"))
+	winIdx, err := strconv.Atoi(r.PathValue("win"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid window index")
+		return
+	}
+	if err := s.Client.SelectWindow(r.Context(), ref, winIdx); err != nil {
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.invalidateSnapshot()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleRenameWindow(w http.ResponseWriter, r *http.Request) {
+	ref := tmux.ParseRef(r.PathValue("id"))
+	winIdx, err := strconv.Atoi(r.PathValue("win"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid window index")
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Name) == "" {
+		writeJSONError(w, http.StatusBadRequest, "name is required")
+		return
+	}
+	if err := s.Client.RenameWindow(r.Context(), ref, winIdx, req.Name); err != nil {
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.invalidateSnapshot()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleKillWindow(w http.ResponseWriter, r *http.Request) {
+	ref := tmux.ParseRef(r.PathValue("id"))
+	winIdx, err := strconv.Atoi(r.PathValue("win"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid window index")
+		return
+	}
+	if err := s.Client.KillWindow(r.Context(), ref, winIdx); err != nil {
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.invalidateSnapshot()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleSplitPane(w http.ResponseWriter, r *http.Request) {
+	ref := tmux.ParseRef(r.PathValue("id"))
+	var req struct {
+		Direction string   `json:"direction"` // "h" (side-by-side) or "v" (top-bottom)
+		Cwd       string   `json:"cwd"`
+		Cmd       []string `json:"cmd"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&req)
+	}
+	horizontal := strings.ToLower(req.Direction) != "v"
+	if err := s.Client.SplitPane(r.Context(), ref, horizontal, req.Cwd, req.Cmd); err != nil {
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.invalidateSnapshot()
+	sess, _ := s.Client.GetSession(r.Context(), ref)
+	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "session": sess})
+}
+
+func (s *Server) handleSelectPane(w http.ResponseWriter, r *http.Request) {
+	ref := tmux.ParseRef(r.PathValue("id"))
+	paneID := r.PathValue("pane")
+	if !strings.HasPrefix(paneID, "%") {
+		paneID = "%" + paneID
+	}
+	if err := s.Client.SelectPane(r.Context(), ref, paneID); err != nil {
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.invalidateSnapshot()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleKillPane(w http.ResponseWriter, r *http.Request) {
+	ref := tmux.ParseRef(r.PathValue("id"))
+	paneID := r.PathValue("pane")
+	if !strings.HasPrefix(paneID, "%") {
+		paneID = "%" + paneID
+	}
+	if err := s.Client.KillPane(r.Context(), ref, paneID); err != nil {
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.invalidateSnapshot()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (s *Server) handleLaunchOmni(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Agent string `json:"agent"` // agy, claude, codex, or shell
@@ -585,7 +750,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	dir := filepath.Join(os.TempDir(), fmt.Sprintf("cac-uploads-%d", os.Getuid()))
+	dir := filepath.Join(os.TempDir(), fmt.Sprintf("ntmux-uploads-%d", os.Getuid()))
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -646,15 +811,10 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 
 	sendSnapshot := func(lastPayload string) string {
-		sessions, hostErrs := s.Client.ListAllHosts(r.Context(), true)
-		payload, err := json.Marshal(map[string]any{
-			"sessions":    nonNilSessions(sessions),
-			"host_errors": nonNilHostErrors(hostErrs),
-		})
-		if err != nil {
+		str := s.snapshotJSON(r.Context())
+		if str == "" {
 			return lastPayload
 		}
-		str := string(payload)
 		if str != lastPayload {
 			_, _ = fmt.Fprintf(w, "event: sessions\ndata: %s\n\n", str)
 			flusher.Flush()
@@ -663,7 +823,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	last := sendSnapshot("")
-	pollTick := time.NewTicker(1500 * time.Millisecond)
+	pollTick := time.NewTicker(2 * time.Second)
 	keepaliveTick := time.NewTicker(15 * time.Second)
 	defer pollTick.Stop()
 	defer keepaliveTick.Stop()
@@ -687,15 +847,15 @@ func (s *Server) handleLLMsTxt(w http.ResponseWriter, r *http.Request) {
 	if r.TLS != nil {
 		base = "https://" + r.Host
 	}
-	fmt.Fprintf(w, `# cac (Coding Agent Console) — HTTP API for Agentic LLMs & Automation
-# Version: %s | tmux socket: %s
+	fmt.Fprintf(w, `# ntmux — ntmux is Not tmux (actually, it is tmux)
+# Thin Web UI + HTTP/LLM API over native tmux | Version: %s | socket: %s
 
-cac manages interactive CLI coding agents (claude, codex, agy, shells, remote SSH)
-as isolated tmux sessions (one session per task on socket -L %s).
+ntmux exposes your normal tmux sessions, windows, and panes (local + SSH hosts)
+as a lightweight Web UI and a clean JSON/SSE/WebSocket HTTP API.
 
 ## Session ID Convention
-- Local session:  <name>           (e.g. "myrepo-claude")
-- Remote session: <name>@<host>    (e.g. "myrepo-codex@gpu01")
+- Local session:  <name>           (e.g. "math")
+- Remote session: <name>@<host>    (e.g. "train@frodo")
 
 ## Status Values
 - "working" : active output / spinner / running tool
@@ -710,81 +870,70 @@ GET    %s/api/health
 GET    %s/api/presets
        -> {presets, hosts}
 
+GET    %s/api/themes
+       -> {dir, themes: [{id, name, ui, xterm}]}
+
 GET    %s/api/sessions[?host=local&screen=1]
-       -> {sessions: [{id, name, host, agent, status, cwd, git_branch, tail, ...}], host_errors: [...]}
+       -> {sessions: [{id, name, host, agent, status, cwd, project, tags, git_branch, remote_url, tail, windows: [{index, name, active, panes: [...]}]}], host_errors: [...]}
 
 POST   %s/api/sessions
-       Body: {"preset": "claude|codex|agy|shell", "name": "optional", "cwd": "/path", "cmd": ["optional"], "host": "local", "note": ""}
+       Body: {"preset": "shell|claude|codex|agy", "name": "optional", "cwd": "/path", "cmd": ["optional"], "host": "local", "note": ""}
        -> 201 {session}
 
 GET    %s/api/sessions/{id}
        -> {session}
 
-GET    %s/api/sessions/{id}/screen[?lines=100&ansi=0]
+GET    %s/api/sessions/{id}/screen[?lines=100&ansi=0&clean=0]
        -> {id, status, lines, ansi, text}
 
 POST   %s/api/sessions/{id}/send
        Body: {"text": "run pytest", "enter": true}  OR  {"keys": ["C-c"]}
        Notes: "text" is safely pasted via tmux load-buffer/paste-buffer (multi-line safe).
-              "enter" defaults to true when "text" is non-empty.
 
 POST   %s/api/sessions/{id}/wait
        Body: {"for": ["idle", "waiting", "exited"], "timeout_sec": 60, "screen": true}
        -> {matched, status, session, screen}
 
+POST   %s/api/sessions/{id}/windows
+       Body: {"name": "optional", "cwd": "optional", "cmd": ["optional"]}
+       -> creates a new native tmux window in the session
+
+POST   %s/api/sessions/{id}/windows/{win}/select
+POST   %s/api/sessions/{id}/windows/{win}/rename   Body: {"name": "new-name"}
+DELETE %s/api/sessions/{id}/windows/{win}
+
+POST   %s/api/sessions/{id}/split
+       Body: {"direction": "h|v", "cwd": "optional", "cmd": ["optional"]}
+       -> splits the active tmux pane horizontally (side-by-side) or vertically (stacked)
+
+POST   %s/api/sessions/{id}/panes/{pane}/select
+DELETE %s/api/sessions/{id}/panes/{pane}
+
 POST   %s/api/sessions/{id}/restart
-       -> respawns the pane with its original command
-
-POST   %s/api/sessions/{id}/rename
-       Body: {"name": "new-session-name"}
-       -> {session}
-
-POST   %s/api/sessions/{id}/pin
-       Body: {"pinned": true}
-       -> {ok, id, pinned}
-
-POST   %s/api/sessions/{id}/note
-       Body: {"note": "waiting on clab job"}
-       -> {ok, id, note}
-
-POST   %s/api/sessions/{id}/tags
-       Body: {"tags": ["math","lean"]}  OR  {"add": ["paper"]}  OR  {"remove": ["wip"]}
-       -> {ok, id, tags}
-
-POST   %s/api/sessions/{id}/project
-       Body: {"project": "my-project"}
-       -> {ok, id, project}
-
-GET    %s/api/themes
-       -> {dir, themes: [{id, name, ui, xterm}]}
-
-POST   %s/api/sessions/{id}/status
-       Body: {"status": "working|waiting|idle"}
-
+POST   %s/api/sessions/{id}/rename    Body: {"name": "new-session-name"}
+POST   %s/api/sessions/{id}/pin       Body: {"pinned": true}
+POST   %s/api/sessions/{id}/note      Body: {"note": "waiting on job"}
+POST   %s/api/sessions/{id}/tags      Body: {"tags": ["math","lean"]} | {"add":[...]} | {"remove":[...]}
+POST   %s/api/sessions/{id}/project   Body: {"project": "my-project"}
+POST   %s/api/sessions/{id}/status    Body: {"status": "working|waiting|idle"}
 DELETE %s/api/sessions/{id}
-       -> kills the tmux session
+
+POST   %s/api/omni                    Body: {"agent": "agy|claude|codex"}
+POST   %s/api/upload                  (multipart or raw image/* -> {path, url, size})
+GET    %s/api/file?path=/abs/img.png  (serves image files for inline rendering)
 
 GET    %s/api/events
-       -> Server-Sent Events (event: sessions) on every status/session change
+       -> Server-Sent Events (event: sessions) on every session/window/status change
 
 WS     %s/ws/sessions/{id}[?cols=120&rows=36]
        -> Raw PTY WebSocket attached to tmux. Send {"type":"resize","cols":120,"rows":36} to resize.
-
-## Quick curl Workflow Example
-# 1. Spawn a session
-curl -s -X POST %s/api/sessions -d '{"preset":"codex","cwd":"/tmp","name":"demo"}'
-# 2. Send a prompt
-curl -s -X POST %s/api/sessions/demo/send -d '{"text":"summarize README.md","enter":true}'
-# 3. Wait for completion and inspect screen
-curl -s -X POST %s/api/sessions/demo/wait -d '{"for":["idle","waiting"],"timeout_sec":120}'
-# 4. Interrupt or kill
-curl -s -X POST %s/api/sessions/demo/send -d '{"keys":["C-c"]}'
-curl -s -X DELETE %s/api/sessions/demo
 `,
-		Version, s.Cfg.Socket, s.Cfg.Socket,
-		base, base, base, base, base, base, base, base, base, base, base, base, base, base, base, base, base, base,
+		Version, s.Cfg.Socket,
+		base, base, base, base, base, base, base, base, base,
+		base, base, base, base, base, base, base,
+		base, base, base, base, base, base, base, base,
+		base, base, base, base,
 		strings.Replace(base, "http", "ws", 1),
-		base, base, base, base, base,
 	)
 }
 

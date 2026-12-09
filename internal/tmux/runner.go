@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/queelius/cac/internal/config"
+	"github.com/queelius/ntmux/internal/config"
 )
 
 // Runner executes tmux commands on a target host (local or remote over SSH).
@@ -43,14 +43,25 @@ func (r *ExecRunner) socketFor(host string) string {
 }
 
 func (r *ExecRunner) controlPath() string {
-	dir := filepath.Join(os.TempDir(), fmt.Sprintf("cac-ssh-%d", os.Getuid()))
+	dir := filepath.Join(os.TempDir(), fmt.Sprintf("ntmux-ssh-%d", os.Getuid()))
 	_ = os.MkdirAll(dir, 0o700)
 	return filepath.Join(dir, "cm-%C")
 }
 
+func isDefaultSocket(sock string) bool {
+	return sock == "" || sock == "default"
+}
+
+func tmuxPrefixArgs(sock string, tmuxArgs ...string) []string {
+	if isDefaultSocket(sock) {
+		return append([]string{}, tmuxArgs...)
+	}
+	return append([]string{"-L", sock}, tmuxArgs...)
+}
+
 func (r *ExecRunner) buildExec(ctx context.Context, host string, tmuxArgs ...string) *exec.Cmd {
 	sock := r.socketFor(host)
-	fullTmux := append([]string{"-L", sock}, tmuxArgs...)
+	fullTmux := tmuxPrefixArgs(sock, tmuxArgs...)
 	if isLocal(host) {
 		return exec.CommandContext(ctx, "tmux", fullTmux...)
 	}
@@ -91,12 +102,12 @@ func (r *ExecRunner) AttachCommand(host, sessionName string, switchIfInside bool
 	sock := r.socketFor(host)
 	if isLocal(host) {
 		if switchIfInside && InsideSocket(sock) {
-			return exec.Command("tmux", "-L", sock, "switch-client", "-t", sessionName), true
+			return exec.Command("tmux", tmuxPrefixArgs(sock, "switch-client", "-t", sessionName)...), true
 		}
-		return exec.Command("tmux", "-L", sock, "attach-session", "-t", sessionName), false
+		return exec.Command("tmux", tmuxPrefixArgs(sock, "attach-session", "-t", sessionName)...), false
 	}
 	hc := r.Cfg.ResolveHost(host)
-	remoteCmd := "tmux " + joinShellQuoted([]string{"-L", sock, "attach-session", "-t", sessionName})
+	remoteCmd := "tmux " + joinShellQuoted(tmuxPrefixArgs(sock, "attach-session", "-t", sessionName))
 	sshArgs := []string{
 		"-t",
 		"-o", "ControlMaster=auto",
@@ -111,7 +122,7 @@ func (r *ExecRunner) AttachCommand(host, sessionName string, switchIfInside bool
 // ShellCommand returns a human-readable equivalent shell command (useful for teaching & debugging).
 func (r *ExecRunner) ShellCommand(host string, tmuxArgs ...string) string {
 	sock := r.socketFor(host)
-	fullTmux := append([]string{"-L", sock}, tmuxArgs...)
+	fullTmux := tmuxPrefixArgs(sock, tmuxArgs...)
 	if isLocal(host) {
 		return "tmux " + joinShellQuoted(fullTmux)
 	}
@@ -126,7 +137,10 @@ func InsideSocket(socket string) bool {
 	if tmuxEnv == "" {
 		return false
 	}
-	// TMUX env looks like "/tmp/tmux-1000/cac,12345,0"
+	if socket == "" {
+		socket = "default"
+	}
+	// TMUX env looks like "/tmp/tmux-1000/default,12345,0"
 	parts := strings.SplitN(tmuxEnv, ",", 2)
 	return filepath.Base(parts[0]) == socket
 }

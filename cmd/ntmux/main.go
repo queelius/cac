@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"github.com/queelius/cac/internal/cli"
+	"github.com/queelius/ntmux/internal/cli"
 )
 
 func main() {

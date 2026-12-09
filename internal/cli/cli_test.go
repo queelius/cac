@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/queelius/cac/internal/config"
-	"github.com/queelius/cac/internal/meta"
-	"github.com/queelius/cac/internal/tmux"
+	"github.com/queelius/ntmux/internal/config"
+	"github.com/queelius/ntmux/internal/meta"
+	"github.com/queelius/ntmux/internal/tmux"
 )
 
 func TestCLIEndToEnd(t *testing.T) {
@@ -129,7 +129,7 @@ func TestCLIEndToEnd(t *testing.T) {
 	if code, cs, _ := runCLI("", "cheatsheet"); code != 0 || !strings.Contains(cs, "Alt-g") {
 		t.Fatalf("unexpected cheatsheet: code=%d", code)
 	}
-	if code, ver, _ := runCLI("", "version"); code != 0 || !strings.Contains(ver, "cac ") {
+	if code, ver, _ := runCLI("", "version"); code != 0 || !strings.Contains(ver, "ntmux ") {
 		t.Fatalf("unexpected version: code=%d out=%q", code, ver)
 	}
 

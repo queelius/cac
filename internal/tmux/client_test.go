@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/queelius/cac/internal/config"
-	"github.com/queelius/cac/internal/meta"
+	"github.com/queelius/ntmux/internal/config"
+	"github.com/queelius/ntmux/internal/meta"
 )
 
 func TestParseRefAndSanitize(t *testing.T) {
@@ -193,6 +193,30 @@ func TestIntegrationTmuxLifecycle(t *testing.T) {
 	restarted, err := client.GetSession(ctx, ref)
 	if err != nil || restarted.Dead {
 		t.Fatalf("expected live session after restart, got %+v (err=%v)", restarted, err)
+	}
+
+	// Verify native tmux windows & panes tree (new-window, split-window, kill-window).
+	if err := client.NewWindow(ctx, ref, "logs", "", []string{"/bin/sh"}); err != nil {
+		t.Fatalf("NewWindow failed: %v", err)
+	}
+	if err := client.SplitPane(ctx, ref, true, "", []string{"/bin/sh"}); err != nil {
+		t.Fatalf("SplitPane failed: %v", err)
+	}
+	withTree, err := client.GetSession(ctx, ref)
+	if err != nil {
+		t.Fatalf("GetSession with windows failed: %v", err)
+	}
+	if len(withTree.Windows) != 2 {
+		t.Fatalf("expected 2 windows, got %d (%+v)", len(withTree.Windows), withTree.Windows)
+	}
+	if len(withTree.Windows[1].Panes) != 2 {
+		t.Fatalf("expected 2 panes in second window, got %d", len(withTree.Windows[1].Panes))
+	}
+	if err := client.SelectWindow(ctx, ref, withTree.Windows[0].Index); err != nil {
+		t.Fatalf("SelectWindow failed: %v", err)
+	}
+	if err := client.KillWindow(ctx, ref, withTree.Windows[1].Index); err != nil {
+		t.Fatalf("KillWindow failed: %v", err)
 	}
 
 	// Rename session and verify new ID works.

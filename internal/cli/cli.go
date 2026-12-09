@@ -18,12 +18,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/queelius/cac/internal/config"
-	"github.com/queelius/cac/internal/importer"
-	"github.com/queelius/cac/internal/omni"
-	"github.com/queelius/cac/internal/server"
-	"github.com/queelius/cac/internal/themes"
-	"github.com/queelius/cac/internal/tmux"
+	"github.com/queelius/ntmux/internal/config"
+	"github.com/queelius/ntmux/internal/importer"
+	"github.com/queelius/ntmux/internal/omni"
+	"github.com/queelius/ntmux/internal/server"
+	"github.com/queelius/ntmux/internal/themes"
+	"github.com/queelius/ntmux/internal/tmux"
 )
 
 // App encapsulates CLI dependencies for clean testing.
@@ -79,7 +79,7 @@ func Run(args []string) int {
 
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "cac: %v\n", err)
+		fmt.Fprintf(os.Stderr, "ntmux: %v\n", err)
 		return 1
 	}
 	if socket != "" {
@@ -164,13 +164,13 @@ func (a *App) Dispatch(ctx context.Context, args []string) int {
 		fmt.Fprint(a.Out, cheatsheetText(a.Cfg.Socket))
 		return 0
 	case "version", "--version":
-		fmt.Fprintf(a.Out, "cac %s (tmux socket: %s)\n", server.Version, a.Cfg.Socket)
+		fmt.Fprintf(a.Out, "ntmux %s — ntmux is Not tmux (actually, it is tmux) [socket: %s]\n", server.Version, a.Cfg.Socket)
 		return 0
 	case "help", "-h", "--help":
 		fmt.Fprint(a.Out, usageText)
 		return 0
 	default:
-		fmt.Fprintf(a.Err, "cac: unknown command %q (run 'cac help')\n", cmd)
+		fmt.Fprintf(a.Err, "ntmux: unknown command %q (run 'ntmux help')\n", cmd)
 		return 2
 	}
 }
@@ -238,7 +238,7 @@ func (a *App) cmdList(ctx context.Context, args []string) int {
 	}
 
 	if len(sessions) == 0 {
-		fmt.Fprintln(a.Out, "No active cac sessions. Start one with: cac new claude | codex | agy | shell")
+		fmt.Fprintln(a.Out, "No active tmux sessions. Start one with: tmux new -s mytask  (or ntmux new)")
 	} else {
 		fmt.Fprintf(a.Out, "%-10s %-24s %-10s %-22s %-6s %s\n", "STATUS", "SESSION", "AGENT", "DIR / BRANCH", "IDLE", "TAIL")
 		for _, s := range sessions {
@@ -251,6 +251,9 @@ func (a *App) cmdList(ctx context.Context, args []string) int {
 				tail = truncate(s.Tail[len(s.Tail)-1], 52)
 			}
 			label := s.ID
+			if len(s.Windows) > 1 {
+				label += fmt.Sprintf(" [%dw]", len(s.Windows))
+			}
 			if s.Pinned {
 				label = "★ " + label
 			}
@@ -378,7 +381,12 @@ func (a *App) cmdAttach(ctx context.Context, args []string) int {
 
 	// Inside cac tmux already? Pop open tmux's native live-preview session tree!
 	if tmux.InsideSocket(a.Cfg.Socket) && a.IsTTY() {
-		cmd := exec.Command("tmux", "-L", a.Cfg.Socket, "choose-tree", "-Z", "-s")
+		var tArgs []string
+		if a.Cfg.Socket != "" && a.Cfg.Socket != "default" {
+			tArgs = append(tArgs, "-L", a.Cfg.Socket)
+		}
+		tArgs = append(tArgs, "choose-tree", "-Z", "-s")
+		cmd := exec.Command("tmux", tArgs...)
 		cmd.Stdin = a.In
 		cmd.Stdout = a.Out
 		cmd.Stderr = a.Err
@@ -616,6 +624,8 @@ func (a *App) cmdStatus(ctx context.Context, args []string) int {
 	var ref tmux.SessionRef
 	if len(args) >= 2 {
 		ref = tmux.ParseRef(args[1])
+	} else if envSess := os.Getenv("NTMUX_SESSION"); envSess != "" {
+		ref = tmux.ParseRef(envSess)
 	} else if envSess := os.Getenv("CAC_SESSION"); envSess != "" {
 		ref = tmux.ParseRef(envSess)
 	} else if tmux.InsideSocket(a.Cfg.Socket) {
@@ -1104,10 +1114,14 @@ func (a *App) cmdServe(ctx context.Context, args []string) int {
 	if strings.HasPrefix(a.Cfg.Listen, ":") {
 		url = "http://127.0.0.1" + a.Cfg.Listen
 	}
-	fmt.Fprintf(a.Out, "cac web & API listening on %s\n", url)
+	fmt.Fprintf(a.Out, "ntmux web & API listening on %s\n", url)
 	fmt.Fprintf(a.Out, "  Web UI:     %s/\n", url)
 	fmt.Fprintf(a.Out, "  LLM guide:  %s/llms.txt\n", url)
-	fmt.Fprintf(a.Out, "  tmux sock:  tmux -L %s\n", a.Cfg.Socket)
+	if a.Cfg.Socket == "" || a.Cfg.Socket == "default" {
+		fmt.Fprintln(a.Out, "  tmux:       default server (plain `tmux ls`)")
+	} else {
+		fmt.Fprintf(a.Out, "  tmux:       tmux -L %s\n", a.Cfg.Socket)
+	}
 	if a.Cfg.Token != "" {
 		fmt.Fprintln(a.Out, "  Auth:       Bearer token enabled")
 	}
@@ -1235,29 +1249,32 @@ func parseFlagsFlexible(fs *flag.FlagSet, args []string) error {
 	return fs.Parse(reordered)
 }
 
-const usageText = `cac — lightweight Coding Agent Console over tmux + ssh + HTTP/WebSocket
+const usageText = `ntmux — ntmux is Not tmux (actually, it is tmux)
+Thin Web UI, SSH multi-host view, and HTTP/LLM API over native tmux.
 
 Usage:
-  cac [-v] [-L <socket>] [--config <path>] <command> [args...]
+  ntmux [-v] [-L <socket>] [--config <path>] <command> [args...]
 
-Commands:
-  (no args)              Interactive session picker (or tmux choose-tree if inside cac)
-  ls [--json]            List sessions (--host, --tag, --project, --no-screen)
+Primary usage:
+  ntmux serve            Start Web UI + HTTP/LLM API + WebSocket PTY (default 127.0.0.1:7682)
+
+Terminal / scripting helpers (plain tmux works seamlessly alongside these):
+  (no args)              Interactive session picker (or tmux choose-tree inside tmux)
+  ls [--json]            List local + SSH tmux sessions (--host, --tag, --project, --no-screen)
   new [preset] [dir]     Spawn session (default: shell; presets: claude, codex, agy, shell)
-                         Flags: -n/--name, -d (detach), --host, --ssh, --dir, --note, -- <cmd>
   attach [id]            Attach to session (local or name@host over SSH)
   pop <id>               Pop session out into its own new Ghostty window
-  import [ghostty]       Discover & safely import open Ghostty tabs (dry-run by default)
+  import [ghostty]       Discover & safely import idle Ghostty tabs (dry-run by default)
   rename <id> <new>      Rename a session
   pin / unpin <id...>    Pin or unpin sessions at the top of the list
   note <id> [text...]    Attach or clear a short note on a session
   tag / untag <id> <t..> Add or remove persistent multi-tags on a session
   project <id> <name>    Set persistent project label on a session
   open <id>              Print/open detected remote-control URL for a session
-  themes                 List built-in & custom themes (~/.config/cac/themes)
+  themes                 List built-in & custom themes (~/.config/ntmux/themes)
   omni [agent]           Start/attach the Omni fleet-commander agent (CLAUDE/AGENTS/GEMINI.md)
-  dashboard              Print fleet telemetry summary (also available in Web UI)
-  next                   Jump to next session needing attention (waiting first)
+  dashboard              Print fleet telemetry summary
+  next                   Jump to next session needing attention
   peek <id> [-n 60]      Capture recent screen lines to stdout
   log <id> [-n 5000]     Dump full scrollback history to stdout
   send <id> [text...]    Paste text + Enter safely (reads stdin if no text args)
@@ -1266,18 +1283,19 @@ Commands:
   status <state> [id]    Set explicit status hook (working|waiting|idle)
   restart <id>           Respawn pane with its original command
   kill <id...>           Kill one or more sessions
-  serve                  Start simple Web UI + HTTP/JSON LLM API + WebSocket PTY
   config [path|init|tmux] Inspect or initialize config.toml and tmux.conf
-  cheatsheet             Print practical tmux + ssh + cac mastery guide
+  cheatsheet             Print practical tmux + ssh + ntmux guide
   version                Show version
-
-Tip: pass -v before any command to see the exact underlying tmux/ssh commands.
 `
 
 func cheatsheetText(socket string) string {
+	tmuxCmd := "tmux"
+	if socket != "" && socket != "default" {
+		tmuxCmd = "tmux -L " + socket
+	}
 	return fmt.Sprintf(`=== cac + tmux + ssh Quick Mastery Cheatsheet ===
 
-Everything in cac is a plain tmux session on isolated socket "-L %s".
+Everything in cac is a plain tmux session (%s).
 You can always use native tmux or ssh directly alongside cac!
 
 1. Inside ANY cac session (default tmux prefix is Ctrl-b):
@@ -1289,9 +1307,10 @@ You can always use native tmux or ssh directly alongside cac!
 
 2. Detach / attach across terminals & SSH:
    cac ls                                        # see all local + remote agents
+   %s ls                                         # exact native tmux equivalent
    cac attach myrepo-claude                      # attach from any terminal
-   tmux -L %s attach -t myrepo-claude           # exact native tmux equivalent
-   ssh -t mybox 'tmux -L %s attach -t foo'      # attach directly over plain SSH
+   %s attach -t myrepo-claude                    # exact native tmux equivalent
+   ssh -t mybox '%s attach -t foo'               # attach directly over plain SSH
    cac attach foo@mybox                          # same thing via cac
 
 3. Make SSH instant (~30ms) by adding ControlMaster to ~/.ssh/config:
@@ -1306,8 +1325,8 @@ You can always use native tmux or ssh directly alongside cac!
    cac ls --json | jq '.[] | select(.status=="waiting")'
 
 5. Web UI + Agentic LLM HTTP API:
-   cac serve --listen 127.0.0.1:7681             # open http://127.0.0.1:7681
-   curl http://127.0.0.1:7681/llms.txt           # self-describing API guide for LLMs
-   ssh -L 7681:127.0.0.1:7681 mybox              # access remote cac web UI safely over SSH
-`, socket, socket, socket)
+   cac serve --listen 127.0.0.1:7682             # open http://127.0.0.1:7682
+   curl http://127.0.0.1:7682/llms.txt           # self-describing API guide for LLMs
+   ssh -L 7682:127.0.0.1:7682 mybox              # access remote cac web UI safely over SSH
+`, tmuxCmd, tmuxCmd, tmuxCmd, tmuxCmd)
 }

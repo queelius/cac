@@ -11,7 +11,7 @@ import (
 
 	"github.com/creack/pty"
 	"github.com/gorilla/websocket"
-	"github.com/queelius/cac/internal/tmux"
+	"github.com/queelius/ntmux/internal/tmux"
 )
 
 var wsUpgrader = websocket.Upgrader{
@@ -53,7 +53,7 @@ func (s *Server) handleWSAttach(w http.ResponseWriter, r *http.Request) {
 
 	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: cols, Rows: rows})
 	if err != nil {
-		_ = conn.WriteMessage(websocket.TextMessage, []byte("\r\n[cac] failed to attach PTY: "+err.Error()+"\r\n"))
+		_ = conn.WriteMessage(websocket.TextMessage, []byte("\r\n[ntmux] failed to attach PTY: "+err.Error()+"\r\n"))
 		return
 	}
 
