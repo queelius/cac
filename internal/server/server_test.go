@@ -9,8 +9,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -530,5 +532,76 @@ console.log('reader.js math tests passed:', rendered.length, 'expressions');
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("reader.js test failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestPinnedDirsAPIAndMissingDetection(t *testing.T) {
+	ts, _ := setupTestServer(t, "")
+
+	dir := t.TempDir()
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+
+	// Pin an existing dir and a missing dir.
+	for _, body := range []string{
+		fmt.Sprintf(`{"dir":%q,"tags":["tools"]}`, dir),
+		fmt.Sprintf(`{"dir":%q}`, missing),
+	} {
+		resp, err := http.Post(ts.URL+"/api/pinned-dirs", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 pinning dir, got %d", resp.StatusCode)
+		}
+	}
+
+	// List pinned dirs and verify exists flags.
+	resp, err := http.Get(ts.URL + "/api/pinned-dirs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listed struct {
+		PinnedDirs []struct {
+			Dir    string `json:"dir"`
+			Exists bool   `json:"exists"`
+		} `json:"pinned_dirs"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&listed)
+	resp.Body.Close()
+	if len(listed.PinnedDirs) != 2 {
+		t.Fatalf("expected 2 pinned dirs, got %+v", listed.PinnedDirs)
+	}
+	existsByDir := map[string]bool{}
+	for _, d := range listed.PinnedDirs {
+		existsByDir[d.Dir] = d.Exists
+	}
+	if !existsByDir[dir] {
+		t.Fatalf("expected existing dir %q to have exists=true", dir)
+	}
+	if existsByDir[missing] {
+		t.Fatalf("expected missing dir %q to have exists=false", missing)
+	}
+
+	// Repoint missing dir to existing dir -> exists becomes true.
+	repResp, err := http.Post(ts.URL+"/api/pinned-dirs/repoint", "application/json",
+		strings.NewReader(fmt.Sprintf(`{"old_dir":%q,"new_dir":%q}`, missing, dir)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repResp.Body.Close()
+	if repResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 repointing dir, got %d", repResp.StatusCode)
+	}
+
+	// Unpin via DELETE.
+	req, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/pinned-dirs?dir="+url.QueryEscape(dir), nil)
+	delResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 deleting pinned dir, got %d", delResp.StatusCode)
 	}
 }

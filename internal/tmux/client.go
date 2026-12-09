@@ -147,6 +147,7 @@ type NewOptions struct {
 	Cmd    []string
 	Env    map[string]string
 	Note   string
+	Tags   []string
 	Width  int
 	Height int
 }
@@ -633,6 +634,11 @@ func (c *Client) NewSession(ctx context.Context, opts NewOptions) (*Session, err
 	}
 	if opts.Note != "" {
 		_ = c.SetOption(ctx, ref, "@ntmux_note", opts.Note)
+	}
+	if len(opts.Tags) > 0 {
+		if clean := meta.NormalizeTags(opts.Tags); len(clean) > 0 {
+			_ = c.SetOption(ctx, ref, "@ntmux_tags", strings.Join(clean, ","))
+		}
 	}
 
 	return c.GetSession(ctx, ref)

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/queelius/ntmux/internal/config"
+	"github.com/queelius/ntmux/internal/meta"
 	"github.com/queelius/ntmux/internal/themes"
 	"github.com/queelius/ntmux/internal/tmux"
 )
@@ -156,6 +157,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/upload", s.withAuth(s.handleUpload))
 	s.mux.HandleFunc("GET /api/files", s.withAuth(s.handleListFiles))
 	s.mux.HandleFunc("GET /api/file", s.withAuth(s.handleServeImageFile))
+
+	// Persistent pinned directories (always visible even when 0 tmux sessions are running)
+	s.mux.HandleFunc("GET /api/pinned-dirs", s.withAuth(s.handleListPinnedDirs))
+	s.mux.HandleFunc("POST /api/pinned-dirs", s.withAuth(s.handlePinDir))
+	s.mux.HandleFunc("POST /api/pinned-dirs/repoint", s.withAuth(s.handleRepointDir))
+	s.mux.HandleFunc("DELETE /api/pinned-dirs", s.withAuth(s.handleUnpinDir))
 
 	// Streaming & interactive PTY
 	s.mux.HandleFunc("GET /api/events", s.withAuth(s.handleEvents))
@@ -298,6 +305,7 @@ type createSessionReq struct {
 	Cwd    string            `json:"cwd"`
 	Host   string            `json:"host"`
 	Note   string            `json:"note"`
+	Tags   []string          `json:"tags"`
 	Env    map[string]string `json:"env"`
 }
 
@@ -308,6 +316,25 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if (req.Host == "" || req.Host == "local") && strings.TrimSpace(req.Cwd) != "" {
+		cwd := strings.TrimSpace(req.Cwd)
+		if cwd == "~" || strings.HasPrefix(cwd, "~/") {
+			if home, err := os.UserHomeDir(); err == nil && home != "" {
+				if cwd == "~" {
+					cwd = home
+				} else {
+					cwd = filepath.Join(home, cwd[2:])
+				}
+			}
+		}
+		fi, err := os.Stat(cwd)
+		if err != nil || !fi.IsDir() {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("directory does not exist: %s", req.Cwd))
+			return
+		}
+		req.Cwd = filepath.Clean(cwd)
+	}
+
 	opts := tmux.NewOptions{
 		Name:  req.Name,
 		Host:  req.Host,
@@ -315,6 +342,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		Cwd:   req.Cwd,
 		Cmd:   req.Cmd,
 		Note:  req.Note,
+		Tags:  req.Tags,
 		Env:   req.Env,
 	}
 	if req.Preset != "" {
@@ -971,6 +999,119 @@ func isAllowedPreviewExt(ext string) bool {
 	}
 }
 
+type pinnedDirView struct {
+	meta.PinnedDir
+	Exists bool `json:"exists"`
+}
+
+func dirExistsLocal(dir string) bool {
+	fi, err := os.Stat(dir)
+	return err == nil && fi.IsDir()
+}
+
+func (s *Server) handleListPinnedDirs(w http.ResponseWriter, r *http.Request) {
+	raw := s.Client.Meta.ListPinnedDirs()
+	views := make([]pinnedDirView, 0, len(raw))
+	for _, d := range raw {
+		exists := true
+		if d.Host == "" || d.Host == "local" {
+			exists = dirExistsLocal(d.Dir)
+		}
+		views = append(views, pinnedDirView{
+			PinnedDir: d,
+			Exists:    exists,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"pinned_dirs": views})
+}
+
+func (s *Server) handlePinDir(w http.ResponseWriter, r *http.Request) {
+	var req meta.PinnedDir
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	dir := strings.TrimSpace(req.Dir)
+	if dir == "" {
+		writeJSONError(w, http.StatusBadRequest, "dir is required")
+		return
+	}
+	if !strings.HasPrefix(dir, "/") && dir != "~" && !strings.HasPrefix(dir, "~/") {
+		writeJSONError(w, http.StatusBadRequest, "dir must be an absolute path or start with ~/")
+		return
+	}
+	saved, err := s.Client.Meta.PinDir(req)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	exists := true
+	if saved.Host == "" || saved.Host == "local" {
+		exists = dirExistsLocal(saved.Dir)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pinned_dir": pinnedDirView{PinnedDir: saved, Exists: exists},
+	})
+}
+
+func (s *Server) handleRepointDir(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Host   string `json:"host"`
+		OldDir string `json:"old_dir"`
+		NewDir string `json:"new_dir"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	newDir := strings.TrimSpace(req.NewDir)
+	if newDir == "" || (!strings.HasPrefix(newDir, "/") && newDir != "~" && !strings.HasPrefix(newDir, "~/")) {
+		writeJSONError(w, http.StatusBadRequest, "new_dir must be an absolute path or start with ~/")
+		return
+	}
+	saved, err := s.Client.Meta.RepointDir(req.Host, req.OldDir, newDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			writeJSONError(w, http.StatusNotFound, "pinned dir not found")
+			return
+		}
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	exists := true
+	if saved.Host == "" || saved.Host == "local" {
+		exists = dirExistsLocal(saved.Dir)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pinned_dir": pinnedDirView{PinnedDir: saved, Exists: exists},
+	})
+}
+
+func (s *Server) handleUnpinDir(w http.ResponseWriter, r *http.Request) {
+	dir := strings.TrimSpace(r.URL.Query().Get("dir"))
+	host := strings.TrimSpace(r.URL.Query().Get("host"))
+	if dir == "" {
+		var req struct {
+			Dir  string `json:"dir"`
+			Host string `json:"host"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		dir = strings.TrimSpace(req.Dir)
+		if host == "" {
+			host = strings.TrimSpace(req.Host)
+		}
+	}
+	if dir == "" {
+		writeJSONError(w, http.StatusBadRequest, "dir is required")
+		return
+	}
+	if err := s.Client.Meta.UnpinDir(host, dir); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -1092,7 +1233,11 @@ POST   %s/api/sessions/{id}/status    Body: {"status": "working|waiting|idle"}
 DELETE %s/api/sessions/{id}
 
 POST   %s/api/upload                  (multipart or raw image/* -> {path, url, size})
-GET    %s/api/file?path=/abs/img.png  (serves image files for inline rendering)
+GET    %s/api/files?dir=/abs/path     (lists previewable .pdf/.md/.tex/image files in dir)
+GET    %s/api/file?path=/abs/file     (serves .pdf/.md/.tex/image files inside $HOME or /tmp)
+GET    %s/api/pinned-dirs             (lists persistent pinned directories with live exists check)
+POST   %s/api/pinned-dirs             Body: {"dir": "/abs/path", "label": "opt", "tags": [...], "note": "opt"}
+DELETE %s/api/pinned-dirs?dir=/path   (unpins a directory)
 
 GET    %s/api/events
        -> Server-Sent Events (event: sessions) on every session/window/status change
@@ -1104,7 +1249,7 @@ WS     %s/ws/sessions/{id}[?cols=120&rows=36]
 		base, base, base, base, base, base, base, base, base,
 		base, base, base, base, base, base, base,
 		base, base, base, base, base, base, base, base,
-		base, base, base,
+		base, base, base, base, base, base, base,
 		strings.Replace(base, "http", "ws", 1),
 	)
 }

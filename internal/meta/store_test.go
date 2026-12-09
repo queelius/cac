@@ -33,3 +33,42 @@ func TestStorePersistsProjectAndMultiTags(t *testing.T) {
 		t.Fatalf("expected [math] after remove, got %v err=%v", after, err)
 	}
 }
+
+func TestStorePinnedDirsCRUDAndRepoint(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "meta.json")
+	s := Open(p)
+
+	d1, err := s.PinDir(PinnedDir{Dir: "/tmp/proj-a", Tags: []string{"Tools", "go"}, Note: "main repo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d1.Label != "proj-a" || d1.Host != "local" || !reflect.DeepEqual(d1.Tags, []string{"go", "tools"}) {
+		t.Fatalf("unexpected pinned dir: %+v", d1)
+	}
+
+	// Upsert updates existing entry rather than duplicating.
+	if _, err := s.PinDir(PinnedDir{Dir: "/tmp/proj-a/", Tags: []string{"web"}}); err != nil {
+		t.Fatal(err)
+	}
+	s2 := Open(p)
+	got := s2.ListPinnedDirs()
+	if len(got) != 1 || !reflect.DeepEqual(got[0].Tags, []string{"web"}) {
+		t.Fatalf("expected 1 updated pinned dir, got %+v", got)
+	}
+
+	// Repoint updates path & auto-updates default label.
+	rep, err := s2.RepointDir("local", "/tmp/proj-a", "/tmp/proj-renamed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Dir != "/tmp/proj-renamed" || rep.Label != "proj-renamed" {
+		t.Fatalf("unexpected repointed dir: %+v", rep)
+	}
+
+	if err := s2.UnpinDir("local", "/tmp/proj-renamed"); err != nil {
+		t.Fatal(err)
+	}
+	if rem := Open(p).ListPinnedDirs(); len(rem) != 0 {
+		t.Fatalf("expected 0 pinned dirs after unpin, got %+v", rem)
+	}
+}

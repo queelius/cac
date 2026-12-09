@@ -17,13 +17,24 @@ type Entry struct {
 	Tags    []string `json:"tags,omitempty"`
 }
 
-// Store persists project & tag assignments across session restarts in a single JSON file.
+// PinnedDir is a persistent bookmarked directory shown in the sidebar even when
+// no tmux session is currently running in it.
+type PinnedDir struct {
+	Dir   string   `json:"dir"`
+	Host  string   `json:"host,omitempty"`
+	Label string   `json:"label,omitempty"`
+	Tags  []string `json:"tags,omitempty"`
+	Note  string   `json:"note,omitempty"`
+}
+
+// Store persists project, tag, and pinned-directory metadata across restarts in a single JSON file.
 type Store struct {
-	mu        sync.Mutex
-	path      string
-	modTime   time.Time
-	ByDir     map[string]Entry `json:"by_dir"`
-	BySession map[string]Entry `json:"by_session"`
+	mu         sync.Mutex
+	path       string
+	modTime    time.Time
+	ByDir      map[string]Entry `json:"by_dir"`
+	BySession  map[string]Entry `json:"by_session"`
+	PinnedDirs []PinnedDir      `json:"pinned_dirs"`
 }
 
 // DefaultPath returns ~/.local/state/ntmux/meta.json (respecting XDG_STATE_HOME).
@@ -68,8 +79,9 @@ func (s *Store) reloadLocked() error {
 		return err
 	}
 	var disk struct {
-		ByDir     map[string]Entry `json:"by_dir"`
-		BySession map[string]Entry `json:"by_session"`
+		ByDir      map[string]Entry `json:"by_dir"`
+		BySession  map[string]Entry `json:"by_session"`
+		PinnedDirs []PinnedDir      `json:"pinned_dirs"`
 	}
 	if err := json.Unmarshal(raw, &disk); err != nil {
 		return err
@@ -80,6 +92,7 @@ func (s *Store) reloadLocked() error {
 	if disk.BySession != nil {
 		s.BySession = disk.BySession
 	}
+	s.PinnedDirs = disk.PinnedDirs
 	s.modTime = fi.ModTime()
 	return nil
 }
@@ -88,9 +101,14 @@ func (s *Store) saveLocked() error {
 	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
 		return err
 	}
+	pinned := s.PinnedDirs
+	if pinned == nil {
+		pinned = []PinnedDir{}
+	}
 	raw, err := json.MarshalIndent(map[string]any{
-		"by_dir":     s.ByDir,
-		"by_session": s.BySession,
+		"by_dir":      s.ByDir,
+		"by_session":  s.BySession,
+		"pinned_dirs": pinned,
 	}, "", "  ")
 	if err != nil {
 		return err
@@ -278,5 +296,134 @@ func cleanDir(d string) string {
 	if d == "" {
 		return ""
 	}
+	if d == "~" || strings.HasPrefix(d, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if d == "~" {
+				d = home
+			} else {
+				d = filepath.Join(home, d[2:])
+			}
+		}
+	}
 	return filepath.Clean(d)
+}
+
+func normHost(h string) string {
+	h = strings.TrimSpace(h)
+	if h == "" {
+		return "local"
+	}
+	return h
+}
+
+// ListPinnedDirs returns all pinned directories sorted by label/basename, then path.
+func (s *Store) ListPinnedDirs() []PinnedDir {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.reloadLocked()
+
+	out := make([]PinnedDir, len(s.PinnedDirs))
+	copy(out, s.PinnedDirs)
+	for i := range out {
+		out[i].Host = normHost(out[i].Host)
+		out[i].Dir = cleanDir(out[i].Dir)
+		if out[i].Label == "" {
+			out[i].Label = filepath.Base(out[i].Dir)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		li := strings.ToLower(out[i].Label)
+		lj := strings.ToLower(out[j].Label)
+		if li != lj {
+			return li < lj
+		}
+		if out[i].Host != out[j].Host {
+			return out[i].Host < out[j].Host
+		}
+		return out[i].Dir < out[j].Dir
+	})
+	return out
+}
+
+// PinDir adds or updates a pinned directory entry keyed by (host, dir).
+func (s *Store) PinDir(p PinnedDir) (PinnedDir, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.reloadLocked()
+
+	p.Host = normHost(p.Host)
+	p.Dir = cleanDir(p.Dir)
+	if p.Dir == "" {
+		return PinnedDir{}, errors.New("dir is required")
+	}
+	p.Label = strings.TrimSpace(p.Label)
+	if p.Label == "" {
+		p.Label = filepath.Base(p.Dir)
+	}
+	p.Tags = NormalizeTags(p.Tags)
+	p.Note = strings.TrimSpace(p.Note)
+
+	updated := false
+	for i := range s.PinnedDirs {
+		if normHost(s.PinnedDirs[i].Host) == p.Host && cleanDir(s.PinnedDirs[i].Dir) == p.Dir {
+			s.PinnedDirs[i] = p
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		s.PinnedDirs = append(s.PinnedDirs, p)
+	}
+	if err := s.saveLocked(); err != nil {
+		return PinnedDir{}, err
+	}
+	return p, nil
+}
+
+// UnpinDir removes a pinned directory keyed by (host, dir).
+func (s *Store) UnpinDir(host, dir string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.reloadLocked()
+
+	h := normHost(host)
+	d := cleanDir(dir)
+	kept := s.PinnedDirs[:0]
+	for _, item := range s.PinnedDirs {
+		if normHost(item.Host) == h && cleanDir(item.Dir) == d {
+			continue
+		}
+		kept = append(kept, item)
+	}
+	s.PinnedDirs = kept
+	return s.saveLocked()
+}
+
+// RepointDir updates a pinned directory's path (e.g. after a folder is moved/renamed).
+func (s *Store) RepointDir(host, oldDir, newDir string) (PinnedDir, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.reloadLocked()
+
+	h := normHost(host)
+	oldKey := cleanDir(oldDir)
+	newKey := cleanDir(newDir)
+	if newKey == "" {
+		return PinnedDir{}, errors.New("new dir is required")
+	}
+	for i := range s.PinnedDirs {
+		if normHost(s.PinnedDirs[i].Host) == h && cleanDir(s.PinnedDirs[i].Dir) == oldKey {
+			oldBase := filepath.Base(oldKey)
+			s.PinnedDirs[i].Dir = newKey
+			if s.PinnedDirs[i].Label == "" || s.PinnedDirs[i].Label == oldBase {
+				s.PinnedDirs[i].Label = filepath.Base(newKey)
+			}
+			res := s.PinnedDirs[i]
+			if err := s.saveLocked(); err != nil {
+				return PinnedDir{}, err
+			}
+			return res, nil
+		}
+	}
+	return PinnedDir{}, os.ErrNotExist
 }
