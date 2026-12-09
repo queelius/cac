@@ -115,9 +115,11 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) routes() {
-	// Public shell, login, and minimal health check
+	// Public shell, PWA manifest, login, and minimal health check
 	s.mux.HandleFunc("GET /", s.handleIndex)
 	s.mux.HandleFunc("GET /reader.js", s.handleReaderJS)
+	s.mux.HandleFunc("GET /manifest.json", s.handleManifest)
+	s.mux.HandleFunc("GET /icon.svg", s.handleIconSVG)
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
 	s.mux.HandleFunc("POST /api/auth/login", s.handleLogin)
 	s.mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
@@ -198,6 +200,25 @@ func (s *Server) handleReaderJS(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write(readerJS)
+}
+
+func (s *Server) handleManifest(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
+	_, _ = w.Write([]byte(`{
+  "name": "ntmux — Terminal",
+  "short_name": "ntmux",
+  "description": "ntmux is Not tmux (actually, it is tmux)",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#282828",
+  "theme_color": "#1d2021",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}`))
+}
+
+func (s *Server) handleIconSVG(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
+	_, _ = w.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="12" fill="#1d2021"/><rect x="4" y="4" width="56" height="56" rx="9" fill="none" stroke="#83a598" stroke-width="3"/><text x="32" y="41" text-anchor="middle" font-family="monospace" font-size="22" font-weight="700" fill="#ebdbb2">&gt;_</text></svg>`))
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {

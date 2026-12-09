@@ -4,6 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ntmux — ntmux is Not tmux</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.min.css" />
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" />
   <style>
@@ -23,11 +25,15 @@
       --mono: "Iosevka", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
     }
-    * { box-sizing: border-box; }
+    * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+    *::-webkit-scrollbar { width: 8px; height: 8px; }
+    *::-webkit-scrollbar-track { background: transparent; }
+    *::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
+    *::-webkit-scrollbar-thumb:hover { background: var(--muted); }
     html, body {
       margin: 0; padding: 0; height: 100%; overflow: hidden;
       background: var(--bg); color: var(--text); font-family: var(--sans);
-      font-size: 13px;
+      font-size: 13px; color-scheme: dark;
     }
     button, input, select, textarea {
       font-family: inherit; font-size: 12px; color: var(--text);
@@ -180,6 +186,7 @@
     }
     .panes-container.split-active .pane-mini-head { display: flex; }
     .pane-term { flex: 1; min-height: 0; padding: 4px; position: relative; }
+    .pane-term.drop-hover { outline: 2px dashed var(--accent); outline-offset: -4px; }
     .pane-term > div { width: 100%; height: 100%; }
     .split-divider {
       display: none; width: 5px; flex: 0 0 5px; cursor: col-resize;
@@ -373,7 +380,7 @@
     <div class="pill-group" id="statusCounts"></div>
     <div class="spacer"></div>
     <select id="themeSelect" class="hide-sm" title="Theme (~/.config/ntmux/themes/*.json)" style="padding:3px 6px;"></select>
-    <button id="btnPalette" class="hide-sm" title="Command palette (Alt+K)">⌘K</button>
+    <button id="btnPalette" class="hide-sm" title="Command palette (Alt+Shift+K)">⌘K</button>
     <button id="btnNotify" title="Toggle desktop notifications">🔕</button>
     <button id="btnViewFocus" class="active-tab">Terminal</button>
     <button id="btnViewSplit" class="hide-sm" title="Two browser panes viewing two sessions side-by-side">2-Up</button>
@@ -423,7 +430,7 @@
           <button id="btnNewWin" title="New native tmux window (Ctrl-b c)">+Win</button>
           <button id="btnSplitH" title="Split tmux pane side-by-side (Ctrl-b %)">Pane ⬌</button>
           <button id="btnSplitV" title="Split tmux pane top/bottom (Ctrl-b &quot;)">Pane ⬍</button>
-          <button id="btnReader" title="Toggle KaTeX Math & Graphics Reader (Alt+M)">∑ Render</button>
+          <button id="btnReader" title="Toggle KaTeX Math & Graphics Reader (Alt+Shift+M)">∑ Render</button>
           <button id="btnTags" title="Edit persistent multi-tags">Tags</button>
           <button id="btnProject" title="Set persistent project label">Project</button>
           <button id="btnNote" title="Add or edit session note">Note</button>
@@ -475,7 +482,7 @@
                 <input type="checkbox" id="readerAuto" checked /> Auto
               </label>
               <button id="btnReaderRefresh" title="Refresh rendered view">↻</button>
-              <button id="btnReaderClose" title="Close reader (Alt+M)">✕</button>
+              <button id="btnReaderClose" title="Close reader (Alt+Shift+M)">✕</button>
             </div>
             <div class="reader-body" id="readerBody"></div>
           </div>
@@ -593,6 +600,8 @@
       resizeTimer: null,
       lastCols: 0,
       lastRows: 0,
+      reconnectTimer: null,
+      reconnectAttempt: 0,
       fallbackTimer: null,
     };
   }
@@ -602,6 +611,7 @@
     hostErrors: [],
     themes: [],
     themeId: localStorage.getItem('cac_theme') || 'gruvbox-dark',
+    fontSize: parseInt(localStorage.getItem('ntmux_font_size') || '13', 10) || 13,
     view: 'focus', // 'focus' | 'split' | 'grid' | 'dash'
     activePaneIdx: 0,
     panes: [makePane(0), makePane(1)],
@@ -699,11 +709,24 @@
     for (const [k, cssVar] of Object.entries(varMap)) {
       if (t.ui && t.ui[k]) root.setProperty(cssVar, t.ui[k]);
     }
+    const isLight = t.id.includes('light');
+    document.documentElement.style.colorScheme = isLight ? 'light' : 'dark';
     for (const p of state.panes) {
       if (p.term && t.xterm) {
         p.term.options.theme = t.xterm;
       }
     }
+  }
+
+  function setTerminalFontSize(px) {
+    const next = Math.max(9, Math.min(26, Math.round(px)));
+    state.fontSize = next;
+    localStorage.setItem('ntmux_font_size', String(next));
+    for (const p of state.panes) {
+      if (p.term) p.term.options.fontSize = next;
+    }
+    refitAllPanes(true);
+    showToast(`Font size: ${next}px`);
   }
 
   function visibleSessionIds() {
@@ -1126,6 +1149,9 @@
   }
 
   function disconnectPane(pane) {
+    clearTimeout(pane.reconnectTimer);
+    pane.reconnectTimer = null;
+    pane.reconnectAttempt = 0;
     if (pane.ws) {
       pane.ws.onclose = null;
       pane.ws.onerror = null;
@@ -1203,7 +1229,7 @@
     const th = currentThemeObj();
     const term = new window.Terminal({
       cursorBlink: true,
-      fontSize: 13,
+      fontSize: state.fontSize,
       fontFamily: '"Iosevka", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
       theme: (th && th.xterm) || { background: '#0d1117', foreground: '#e6edf3', cursor: '#58a6ff' },
       scrollback: 5000,
@@ -1214,36 +1240,79 @@
     if (window.WebLinksAddon) term.loadAddon(new window.WebLinksAddon.WebLinksAddon());
 
     // Custom keybindings inside xterm.js:
-    // - Shift+Enter: insert newline (\x1b\r, matching Ghostty) — block keydown/keypress/keyup so Enter doesn't also submit!
-    // - Ctrl+Shift+C: copy active selection to OS clipboard
-    // - Ctrl+Shift+V: paste text (or upload clipboard image!) into terminal
-    // - Alt+K / Alt+M / Alt+Shift+S: pass through to global ntmux shortcuts
+    // - Shift+Enter: insert newline (\x1b\r, matching Ghostty)
+    // - Ctrl+Shift+C / Ctrl+Shift+V: OS clipboard copy/paste (including clipboard images)
+    // - Ctrl+= / Ctrl+- / Ctrl+0: terminal font size zoom (instead of browser page zoom)
+    // - Ctrl+R / Ctrl+L / Ctrl+P / Ctrl+S: prevent Chrome reload/URL-bar/print/save so they reach your shell!
+    // - Alt+Shift+K / Alt+Shift+M / Alt+Shift+S: ntmux chrome shortcuts (leaves ALL plain Alt+<key> for terminal!)
     term.attachCustomKeyEventHandler((ev) => {
+      const k = ev.key.toLowerCase();
       if (ev.key === 'Enter' && ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
         if (ev.type === 'keydown' && pane.ws && pane.ws.readyState === WebSocket.OPEN) {
           pane.ws.send('\x1b\r');
         }
         return false;
       }
-      if (ev.ctrlKey && ev.shiftKey && !ev.altKey && !ev.metaKey && ev.key.toLowerCase() === 'c') {
+      if (ev.ctrlKey && ev.shiftKey && !ev.altKey && !ev.metaKey && k === 'c') {
         if (ev.type === 'keydown') {
           const sel = term.getSelection();
-          if (sel) {
-            navigator.clipboard.writeText(sel).then(() => showToast('Copied selection')).catch(() => {});
-          }
+          if (sel) navigator.clipboard.writeText(sel).then(() => showToast('Copied selection')).catch(() => {});
         }
         return false;
       }
-      if (ev.ctrlKey && ev.shiftKey && !ev.altKey && !ev.metaKey && ev.key.toLowerCase() === 'v') {
+      if (ev.ctrlKey && ev.shiftKey && !ev.altKey && !ev.metaKey && k === 'v') {
+        if (ev.type === 'keydown') pasteIntoPane(pane);
+        return false;
+      }
+      // Terminal font zoom (Ctrl+=, Ctrl+-, Ctrl+0)
+      if (ev.ctrlKey && !ev.altKey && !ev.metaKey && (ev.key === '=' || ev.key === '+' || ev.key === '-' || ev.key === '_' || ev.key === '0')) {
+        ev.preventDefault();
         if (ev.type === 'keydown') {
-          pasteIntoPane(pane);
+          if (ev.key === '=' || ev.key === '+') setTerminalFontSize(state.fontSize + 1);
+          else if (ev.key === '-' || ev.key === '_') setTerminalFontSize(state.fontSize - 1);
+          else setTerminalFontSize(13);
         }
         return false;
       }
-      if (ev.altKey && (ev.key.toLowerCase() === 'k' || ev.key.toLowerCase() === 'm' || (ev.shiftKey && ev.key.toLowerCase() === 's'))) {
+      // Prevent browser defaults on common shell Ctrl-keys so xterm.js forwards them to tmux/bash!
+      if (ev.ctrlKey && !ev.shiftKey && !ev.altKey && !ev.metaKey && (k === 'r' || k === 'l' || k === 'p' || k === 's' || k === 'k' || k === 'u')) {
+        ev.preventDefault();
+        return true;
+      }
+      // Only Alt+Shift+K/M/S belong to ntmux chrome; ALL plain Alt+<key> (like Alt+M, Alt+G, Alt+B/F) go straight to terminal!
+      if (ev.altKey && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && (k === 'k' || k === 'm' || k === 's')) {
         return false;
       }
       return true;
+    });
+
+    // Drag-and-drop image upload straight onto the terminal canvas (just like Ghostty!)
+    const termWrap = pane.el.parentElement;
+    termWrap.addEventListener('dragover', (e) => {
+      if (e.dataTransfer && e.dataTransfer.types.includes('Files')) {
+        e.preventDefault();
+        termWrap.classList.add('drop-hover');
+      }
+    });
+    termWrap.addEventListener('dragleave', () => termWrap.classList.remove('drop-hover'));
+    termWrap.addEventListener('drop', async (e) => {
+      termWrap.classList.remove('drop-hover');
+      const files = e.dataTransfer && e.dataTransfer.files;
+      if (!files || files.length === 0) return;
+      e.preventDefault();
+      for (const file of files) {
+        if (!file.type || !file.type.startsWith('image/')) continue;
+        try {
+          const fd = new FormData();
+          fd.append('file', file, file.name || 'drop.png');
+          const res = await fetch('/api/upload', { method: 'POST', credentials: 'same-origin', body: fd });
+          const data = await res.json();
+          if (res.ok && data.path && pane.ws && pane.ws.readyState === WebSocket.OPEN) {
+            pane.ws.send(data.path + ' ');
+            showToast(`Dropped image: ${data.path}`);
+          }
+        } catch (err) { showToast(err.message); }
+      }
     });
 
     // OSC 52 clipboard handler: when tmux (mouse on) copies text, copy straight to OS clipboard!
@@ -1354,6 +1423,7 @@
     pane.ws = ws;
 
     ws.onopen = () => {
+      pane.reconnectAttempt = 0;
       if (state.activePaneIdx === paneIdx && pane.term) pane.term.focus();
       ws.send(JSON.stringify({ type: 'resize', cols: pane.term.cols, rows: pane.term.rows }));
     };
@@ -1362,7 +1432,21 @@
       else pane.term.write(ev.data);
     };
     ws.onclose = () => {
-      if (pane.sessionId === id) pane.term.write('\r\n\x1b[90m[detached — click session to reconnect]\x1b[0m\r\n');
+      if (pane.sessionId !== id) return;
+      // Silent auto-reconnect with short backoff (handles laptop sleep / brief Wi-Fi blips seamlessly)
+      if (!state.sessions.some((s) => s.id === id)) {
+        pane.term.write('\r\n\x1b[90m[session closed]\x1b[0m\r\n');
+        return;
+      }
+      const delay = Math.min(4000, 500 * Math.pow(2, pane.reconnectAttempt));
+      pane.reconnectAttempt++;
+      pane.term.write(`\r\n\x1b[90m[reconnecting in ${(delay/1000).toFixed(1)}s…]\x1b[0m\r\n`);
+      clearTimeout(pane.reconnectTimer);
+      pane.reconnectTimer = setTimeout(() => {
+        if (pane.sessionId === id && state.sessions.some((s) => s.id === id)) {
+          selectSessionInPane(paneIdx, id);
+        }
+      }, delay);
     };
   }
 
@@ -1696,7 +1780,7 @@
       }
     }
     const actions = [
-      { label: '∑ Toggle KaTeX / Graphics Reader', hint: 'Alt+M', run: () => setReaderOpen(!state.readerOpen) },
+      { label: '∑ Toggle KaTeX / Graphics Reader', hint: 'Alt+Shift+M', run: () => setReaderOpen(!state.readerOpen) },
       { label: '+ New session', hint: 'action', run: () => { $('newModal').classList.add('open'); $('newCwd').focus(); } },
       { label: 'View: Telemetry Dashboard', hint: 'view', run: () => setView('dash') },
       { label: 'View: Toggle Split (2-up)', hint: 'view', run: () => setView(state.view === 'split' ? 'focus' : 'split') },
@@ -1918,20 +2002,28 @@
   });
   updateNotifyButton();
 
-  // Global shortcuts
+  // Global shortcuts: use Alt+Shift+<key> so ALL plain Alt+<key> pass untouched to tmux/shell/agents!
   window.addEventListener('keydown', (e) => {
-    if (e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
+    const k = e.key.toLowerCase();
+    if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && k === 'k') {
       e.preventDefault();
       if ($('paletteModal').classList.contains('open')) closePalette();
       else openPalette();
-    } else if (e.altKey && !e.shiftKey && e.key.toLowerCase() === 'm') {
+    } else if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && k === 'm') {
       e.preventDefault();
       setReaderOpen(!state.readerOpen);
-    } else if (e.altKey && e.shiftKey && e.key.toLowerCase() === 's') {
+    } else if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && k === 's') {
       e.preventDefault();
       setSidebarCollapsed(!$('sidebar').classList.contains('collapsed'));
     } else if (e.key === 'Escape' && $('paletteModal').classList.contains('open')) {
       closePalette();
+    }
+  });
+  // Guard accidental Ctrl+W tab close while an active terminal is open (Chrome PWA app mode passes Ctrl+W straight through)
+  window.addEventListener('beforeunload', (e) => {
+    if (state.panes[0].ws && state.panes[0].ws.readyState === WebSocket.OPEN) {
+      e.preventDefault();
+      e.returnValue = '';
     }
   });
   window.addEventListener('resize', () => refitAllPanes(false));
