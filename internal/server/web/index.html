@@ -696,6 +696,21 @@
   </form>
 </div>
 
+<!-- Confirmation Modal (themed, with "Don't ask again" checkbox) -->
+<div class="modal-backdrop" id="confirmModal">
+  <div class="modal" style="max-width:380px;">
+    <h3 id="confirmTitle">Confirm</h3>
+    <div id="confirmMsg" style="font-size:13px;color:var(--text);line-height:1.45;"></div>
+    <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;cursor:pointer;margin-top:2px;">
+      <input type="checkbox" id="confirmDontAsk" /> Don't ask again (re-enable anytime in ⚙)
+    </label>
+    <div class="modal-actions">
+      <button type="button" id="btnConfirmCancel">Cancel</button>
+      <button type="button" id="btnConfirmOK" class="danger">Confirm</button>
+    </div>
+  </div>
+</div>
+
 <div class="toast" id="toast"></div>
 
 <script src="/static/__NTMUX_ASSET_V__/vendor/xterm.js"></script>
@@ -1330,7 +1345,7 @@
         wb.querySelectorAll('[data-kill-win]').forEach((btn) => {
           btn.addEventListener('click', async (e) => {
             e.stopPropagation();
-            if (!confirmDestructive(`Close tmux window ${btn.dataset.killWin}?`)) return;
+            if (!(await confirmDestructive(`Close tmux window ${btn.dataset.killWin}?`))) return;
             try {
               await api(`/api/sessions/${encodeURIComponent(s.id)}/windows/${btn.dataset.killWin}`, { method: 'DELETE' });
               await refreshSessions();
@@ -1349,7 +1364,7 @@
         wb.querySelectorAll('[data-kill-pane]').forEach((btn) => {
           btn.addEventListener('click', async (e) => {
             e.stopPropagation();
-            if (!confirmDestructive(`Close tmux pane ${btn.dataset.killPane}?`)) return;
+            if (!(await confirmDestructive(`Close tmux pane ${btn.dataset.killPane}?`))) return;
             try {
               await api(`/api/sessions/${encodeURIComponent(s.id)}/panes/${encodeURIComponent(btn.dataset.killPane)}`, { method: 'DELETE' });
               await refreshSessions();
@@ -1974,7 +1989,7 @@
       showToast(`Sent Ctrl-C to ${el.dataset.cc}`);
     }));
     gv.querySelectorAll('[data-kill]').forEach((el) => el.addEventListener('click', async () => {
-      if (!confirmDestructive(`Kill session ${el.dataset.kill}?`)) return;
+      if (!(await confirmDestructive(`Kill session ${el.dataset.kill}?`))) return;
       await api(`/api/sessions/${encodeURIComponent(el.dataset.kill)}`, { method: 'DELETE' });
       refreshSessions();
     }));
@@ -2591,9 +2606,31 @@
     });
   }
 
-  function confirmDestructive(msg) {
-    return !state.uiPrefs.confirmDestructive || confirm(msg);
+  let confirmResolver = null;
+  function resolveConfirm(ok) {
+    const modal = $('confirmModal');
+    if (modal) modal.classList.remove('open');
+    if (ok && $('confirmDontAsk') && $('confirmDontAsk').checked) {
+      setUIPref('confirmDestructive', false);
+    }
+    const fn = confirmResolver;
+    confirmResolver = null;
+    if (fn) fn(ok);
   }
+
+  function confirmDestructive(msg) {
+    if (!state.uiPrefs.confirmDestructive) return Promise.resolve(true);
+    if (confirmResolver) resolveConfirm(false);
+    $('confirmMsg').textContent = msg;
+    $('confirmDontAsk').checked = false;
+    $('confirmModal').classList.add('open');
+    setTimeout(() => $('btnConfirmOK').focus(), 20);
+    return new Promise((res) => { confirmResolver = res; });
+  }
+
+  $('btnConfirmCancel').addEventListener('click', () => resolveConfirm(false));
+  $('btnConfirmOK').addEventListener('click', () => resolveConfirm(true));
+  $('confirmModal').addEventListener('click', (e) => { if (e.target === $('confirmModal')) resolveConfirm(false); });
 
   function closePopovers() {
     $('settingsPopover').classList.remove('open');
@@ -2917,6 +2954,7 @@
       e.preventDefault();
       setUIPref('composer', !state.uiPrefs.composer);
     } else if (e.key === 'Escape') {
+      if (confirmResolver) { resolveConfirm(false); return; }
       if ($('paletteModal').classList.contains('open')) closePalette();
       closePopovers();
     }
@@ -3164,7 +3202,7 @@
   $('btnRestart').addEventListener('click', async () => {
     const id = selectedId();
     if (!id) return;
-    if (!confirmDestructive(`Respawn active pane in ${id}? This terminates the running process.`)) return;
+    if (!(await confirmDestructive(`Respawn active pane in ${id}? This terminates the running process.`))) return;
     try {
       await api(`/api/sessions/${encodeURIComponent(id)}/restart`, { method: 'POST' });
       showToast(`Respawned pane in ${id}`);
@@ -3177,7 +3215,7 @@
     if (!id) return;
     const s = state.sessions.find((x) => x.id === id);
     const hostNote = (s && s.host && s.host !== 'local') ? ` on host ${s.host}` : '';
-    if (!confirmDestructive(`Kill tmux session "${id}"${hostNote}?`)) return;
+    if (!(await confirmDestructive(`Kill tmux session "${id}"${hostNote}?`))) return;
     try {
       await api(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
       if (targetPane.sessionId === id) {
