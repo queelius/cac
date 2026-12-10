@@ -711,6 +711,19 @@
   </div>
 </div>
 
+<!-- Input Prompt Modal (replaces native window.prompt everywhere) -->
+<div class="modal-backdrop" id="promptModal">
+  <form class="modal" id="promptDialogForm" style="max-width:420px;">
+    <h3 id="promptDialogTitle">Input</h3>
+    <div id="promptDialogMsg" style="font-size:12px;color:var(--muted);line-height:1.45;white-space:pre-wrap;display:none;"></div>
+    <input id="promptDialogInput" type="text" autocomplete="off" />
+    <div class="modal-actions">
+      <button type="button" id="btnPromptCancel">Cancel</button>
+      <button type="submit" class="primary">Save</button>
+    </div>
+  </form>
+</div>
+
 <div class="toast" id="toast"></div>
 
 <script src="/static/__NTMUX_ASSET_V__/vendor/xterm.js"></script>
@@ -1332,7 +1345,7 @@
             } catch (err) { showToast(err.message); }
           });
           el.addEventListener('dblclick', async () => {
-            const nn = prompt('Rename tmux window:');
+            const nn = await promptDialog('Rename tmux window', '', '', 'window name');
             if (!nn || !nn.trim()) return;
             try {
               await api(`/api/sessions/${encodeURIComponent(s.id)}/windows/${el.dataset.selWin}/rename`, {
@@ -2242,7 +2255,12 @@
 
   async function openPinnedDir(d, forceNew = false) {
     if (!d.exists) {
-      const next = prompt(`Directory not found on disk:\n${d.dir}\n\nEnter a new path to re-point this pin (or Cancel and click × to unpin):`, d.dir);
+      const next = await promptDialog(
+        'Re-point pinned directory',
+        `Directory not found on disk:\n${d.dir}\n\nEnter a new path (or Cancel and click × to unpin):`,
+        d.dir,
+        '/path/to/directory'
+      );
       if (!next || !next.trim() || next.trim() === d.dir) return;
       try {
         await api('/api/pinned-dirs/repoint', {
@@ -2282,7 +2300,7 @@
   }
 
   async function promptPinDir(defaultDir = '', defaultHost = 'local', extra = {}) {
-    const raw = prompt('Directory path to pin (absolute or ~/...):', defaultDir || '~/');
+    const raw = await promptDialog('Pin directory', 'Absolute path or ~/…', defaultDir || '~/', '~/projects/myrepo');
     if (!raw || !raw.trim()) return;
     try {
       await api('/api/pinned-dirs', {
@@ -2632,6 +2650,36 @@
   $('btnConfirmOK').addEventListener('click', () => resolveConfirm(true));
   $('confirmModal').addEventListener('click', (e) => { if (e.target === $('confirmModal')) resolveConfirm(false); });
 
+  let promptResolver = null;
+  function resolvePromptDialog(val) {
+    const modal = $('promptModal');
+    if (modal) modal.classList.remove('open');
+    const fn = promptResolver;
+    promptResolver = null;
+    if (fn) fn(val);
+  }
+
+  function promptDialog(title, msg = '', defaultVal = '', placeholder = '') {
+    if (promptResolver) resolvePromptDialog(null);
+    $('promptDialogTitle').textContent = title;
+    const msgEl = $('promptDialogMsg');
+    msgEl.textContent = msg;
+    msgEl.style.display = msg ? 'block' : 'none';
+    const inp = $('promptDialogInput');
+    inp.value = defaultVal;
+    inp.placeholder = placeholder;
+    $('promptModal').classList.add('open');
+    setTimeout(() => { inp.focus(); inp.select(); }, 20);
+    return new Promise((res) => { promptResolver = res; });
+  }
+
+  $('btnPromptCancel').addEventListener('click', () => resolvePromptDialog(null));
+  $('promptModal').addEventListener('click', (e) => { if (e.target === $('promptModal')) resolvePromptDialog(null); });
+  $('promptDialogForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    resolvePromptDialog($('promptDialogInput').value);
+  });
+
   function closePopovers() {
     $('settingsPopover').classList.remove('open');
     $('sessionMenu').classList.remove('open');
@@ -2717,7 +2765,7 @@
   async function editActiveNote() {
     const s = state.sessions.find((x) => x.id === selectedId());
     if (!s) return;
-    const next = prompt('Session note (leave empty to clear):', s.note || '');
+    const next = await promptDialog('Session note', 'Leave empty to clear.', s.note || '', 'e.g. investigating auth bug');
     if (next === null) return;
     try {
       await api(`/api/sessions/${encodeURIComponent(s.id)}/note`, { method: 'POST', body: JSON.stringify({ note: next.trim() }) });
@@ -2730,7 +2778,7 @@
     const s = state.sessions.find((x) => x.id === selectedId());
     if (!s) return;
     const cur = (s.tags || []).join(', ');
-    const next = prompt('Persistent tags (comma-separated, e.g. math, lean, paper):', cur);
+    const next = await promptDialog('Session tags', 'Comma-separated (leave empty to clear).', cur, 'math, lean, paper');
     if (next === null) return;
     const tags = next.split(',').map((t) => t.trim()).filter(Boolean);
     try {
@@ -2743,7 +2791,7 @@
   async function editActiveProject() {
     const s = state.sessions.find((x) => x.id === selectedId());
     if (!s) return;
-    const next = prompt('Persistent project name:', s.project || '');
+    const next = await promptDialog('Project name', 'Leave empty to auto-infer from directory.', s.project || '', 'project name');
     if (next === null) return;
     try {
       await api(`/api/sessions/${encodeURIComponent(s.id)}/project`, { method: 'POST', body: JSON.stringify({ project: next.trim() }) });
@@ -2755,7 +2803,7 @@
   async function renameActiveSession() {
     const s = state.sessions.find((x) => x.id === selectedId());
     if (!s) return;
-    const next = prompt('Rename session:', s.name);
+    const next = await promptDialog('Rename session', '', s.name, 'session name');
     if (!next || next.trim() === '' || next.trim() === s.name) return;
     try {
       const res = await api(`/api/sessions/${encodeURIComponent(s.id)}/rename`, { method: 'POST', body: JSON.stringify({ name: next.trim() }) });
@@ -2954,6 +3002,7 @@
       e.preventDefault();
       setUIPref('composer', !state.uiPrefs.composer);
     } else if (e.key === 'Escape') {
+      if (promptResolver) { resolvePromptDialog(null); return; }
       if (confirmResolver) { resolveConfirm(false); return; }
       if ($('paletteModal').classList.contains('open')) closePalette();
       closePopovers();
