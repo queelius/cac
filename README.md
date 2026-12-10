@@ -75,11 +75,15 @@ Makefile service controls: `make start`, `make stop`, `make restart`, `make stat
 - **Fail-closed non-loopback bind:** `ntmux serve` refuses to bind any non-loopback address (`0.0.0.0`, LAN IP, etc.) without a strong token. Generate a 256-bit token with `ntmux token` and set `token = "..."` in `~/.config/ntmux/config.toml` (or `NTMUX_TOKEN` / `--token`).
 - **No tokens in URLs or `localStorage`:** Browsers sign in via `POST /api/auth/login`, which sets an `HttpOnly; SameSite=Strict` (and `Secure` over HTTPS) HMAC-signed session cookie. Scripts and LLMs use `Authorization: Bearer <token>`. Query-string `?token=` is rejected.
 - **Cross-Site WebSocket Hijacking (CSWSH) protection:** Strict Same-Origin verification on WebSocket upgrades (`allowed_origins` configurable in `config.toml`).
-- **Brute-force rate limiting & headers:** Per-IP auth rate limiting (`429 Too Many Requests`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `HSTS` over HTTPS, sandboxed SVG serving, and `/api/file` restricted to `$HOME` and `/tmp`.
+- **Brute-force rate limiting & headers:** Per-IP auth rate limiting (`429 Too Many Requests`; a signed-in browser and a long token keep working during a lockout), `X-Frame-Options: SAMEORIGIN`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin`, a Content-Security-Policy on the Web UI, `HSTS` over HTTPS, sandboxed SVG serving, and `/api/file` restricted to `$HOME` and `/tmp`.
+- **Cross-site request and DNS-rebinding protection:** Requests that a browser marks as coming from another site are refused, and so are state-changing requests whose body is not JSON, an image or a form upload. Without a token, the `Host` header must be an IP address or `localhost`; list any other name you use in `allowed_hosts = ["devbox.lan"]`.
+- **Same account only (Linux, no token):** On loopback without a token, `ntmux` answers only connections made by your own account (and root), so other people on a shared machine cannot drive your shells. A proxy or tunnel that runs under a different account needs a token, or `allow_other_local_users = true`.
+- **Keep the token out of `ps` and out of readable files:** prefer `--token-file ~/.config/ntmux/token` (mode `0600`) or `token = "..."` in `config.toml` (written `0600` by `ntmux config init`) over `--token` on the command line. `ntmux` warns when a token file is readable by others or the token is short.
+- **SSH hosts:** any `name@host` is tried as an ssh destination by default. Set `strict_hosts = true` to allow only the hosts listed under `[hosts]`.
 - **Recommended internet topologies:**
-  - **Tailscale:** `tailscale serve 7682` (keeps `ntmux` on `127.0.0.1:7682` with Tailscale HTTPS + ACLs + optional `ntmux` token).
-  - **Reverse proxy (Caddy / nginx / Cloudflare Tunnel):** run `ntmux serve --listen 127.0.0.1:7682 --token "$(ntmux token)" --trust-proxy` behind HTTPS.
-  - **Direct native TLS:** `ntmux serve --listen 0.0.0.0:7682 --token "$(ntmux token)" --tls-cert fullchain.pem --tls-key privkey.pem`.
+  - **Tailscale:** `tailscale serve 7682` (keeps `ntmux` on `127.0.0.1:7682` with Tailscale HTTPS + ACLs). Set a token, or without one add your `*.ts.net` name to `allowed_hosts`; then everyone your tailnet ACLs let in gets your shells.
+  - **Reverse proxy (Caddy / nginx / Cloudflare Tunnel):** `ntmux token > ~/.config/ntmux/token && chmod 600 ~/.config/ntmux/token`, then run `ntmux serve --listen 127.0.0.1:7682 --token-file ~/.config/ntmux/token --trust-proxy` behind HTTPS. With `--trust-proxy` the client address is taken from the last `X-Forwarded-For` entry, the one your own proxy adds.
+  - **Direct native TLS:** `ntmux serve --listen 0.0.0.0:7682 --token-file ~/.config/ntmux/token --tls-cert fullchain.pem --tls-key privkey.pem`.
 
 ---
 

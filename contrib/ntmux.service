@@ -10,5 +10,21 @@ Restart=on-failure
 RestartSec=2
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin:/snap/bin
 
+# Files that ntmux and the shells it starts create are private by default.
+UMask=0077
+
+# Optional token, kept out of the unit file and out of `ps`. Create the file with
+#   install -m 600 /dev/null ~/.config/ntmux/env
+#   echo "NTMUX_TOKEN=$(ntmux token)" > ~/.config/ntmux/env
+# The leading "-" makes the file optional. ntmux removes NTMUX_TOKEN from its own
+# environment at startup, so the shells it starts do not inherit it.
+EnvironmentFile=-%h/.config/ntmux/env
+
+# No ProtectSystem/ProtectHome/NoNewPrivileges/PrivateTmp here on purpose: when ntmux
+# starts the tmux server, that server and every shell in it live in this unit, so
+# sandboxing the unit would sandbox your terminals (no sudo, read-only paths, a
+# private /tmp that other programs cannot see). The protection for this service is
+# who may talk to it: keep it on 127.0.0.1 and set a token on shared machines.
+
 [Install]
 WantedBy=default.target
