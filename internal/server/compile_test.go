@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/queelius/ntmux/internal/config"
 )
@@ -135,5 +136,63 @@ func TestCompileEndpointSecurityCustomAndTex(t *testing.T) {
 	}
 	if logStr, _ := out["log"].(string); !strings.Contains(logStr, "undefinedmacro") && !bytes.Contains([]byte(logStr), []byte("!")) {
 		t.Fatalf("expected error details in log, got: %q", logStr)
+	}
+}
+
+func TestCompileRejectsStaleOutputAllowsIncremental(t *testing.T) {
+	srv := newAssetTestServer(t)
+	srv.Cfg.Compilers["noop"] = config.CompilerConfig{
+		Cmd:       []string{"/bin/sh", "-c", "exit 0"},
+		OutputExt: ".out",
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	dir := t.TempDir()
+	src := filepath.Join(dir, "doc.noop")
+	outFile := filepath.Join(dir, "doc.out")
+	if err := os.WriteFile(outFile, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(src, []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	// Make output strictly older than source -> must be rejected as stale.
+	if err := os.Chtimes(outFile, now.Add(-10*time.Second), now.Add(-10*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(src, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	b, _ := json.Marshal(map[string]string{"path": src})
+	res, err := http.Post(ts.URL+"/api/compile", "application/json", strings.NewReader(string(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]any
+	_ = json.NewDecoder(res.Body).Decode(&body)
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnprocessableEntity || body["ok"] != false {
+		t.Fatalf("stale output should fail with 422, got %d %v", res.StatusCode, body)
+	}
+	if !strings.Contains(strings.ToLower(body["error"].(string)), "stale") {
+		t.Fatalf("expected stale error message, got %v", body["error"])
+	}
+
+	// Touch output to be newer than source -> incremental build succeeds.
+	if err := os.Chtimes(outFile, now.Add(5*time.Second), now.Add(5*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	res, err = http.Post(ts.URL+"/api/compile", "application/json", strings.NewReader(string(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body = nil
+	_ = json.NewDecoder(res.Body).Decode(&body)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || body["ok"] != true {
+		t.Fatalf("up-to-date incremental output should succeed, got %d %v", res.StatusCode, body)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/queelius/ntmux/internal/config"
@@ -18,22 +19,74 @@ import (
 
 const defaultCompileTimeout = 30 * time.Second
 
-// compileLocks prevents overlapping compiles of the same file path.
+// Compile limits: a compiler is a full program run on request, so bound how many run at once,
+// how much of their output is kept, and make sure a timed-out run is really gone.
+const (
+	maxConcurrentCompiles = 4
+	maxCompileOutput      = 1 << 20
+)
+
+var compileSlots = make(slots, maxConcurrentCompiles)
+
+// compileLocks prevents overlapping compiles of the same file path. Entries are reference
+// counted and removed when idle, so the map cannot grow with every path ever compiled.
+type compileLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
 var (
 	compileLocksMu sync.Mutex
-	compileLocks   = map[string]*sync.Mutex{}
+	compileLocks   = map[string]*compileLock{}
 )
 
 func lockCompilePath(p string) func() {
 	compileLocksMu.Lock()
-	m, ok := compileLocks[p]
+	l, ok := compileLocks[p]
 	if !ok {
-		m = &sync.Mutex{}
-		compileLocks[p] = m
+		l = &compileLock{}
+		compileLocks[p] = l
 	}
+	l.refs++
 	compileLocksMu.Unlock()
-	m.Lock()
-	return m.Unlock
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		compileLocksMu.Lock()
+		if l.refs--; l.refs == 0 {
+			delete(compileLocks, p)
+		}
+		compileLocksMu.Unlock()
+	}
+}
+
+// cappedBuffer keeps the first max bytes written to it and silently drops the rest, so a
+// compiler that prints without end cannot fill the server's memory.
+type cappedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if room := c.max - c.buf.Len(); room > 0 {
+		if len(p) > room {
+			c.buf.Write(p[:room])
+		} else {
+			c.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (c *cappedBuffer) String() string { return c.buf.String() }
+
+// safeFileArg makes a file name safe to pass as a bare argument: a name that starts with "-"
+// would otherwise be read by the compiler as an option.
+func safeFileArg(name string) string {
+	if strings.HasPrefix(name, "-") {
+		return "./" + name
+	}
+	return name
 }
 
 // resolveCompilerCommand resolves the executable and expanded arguments for a configured compiler.
@@ -58,11 +111,11 @@ func resolveCompilerCommand(cc config.CompilerConfig, resolvedPath string) (bin 
 	}
 
 	repl := strings.NewReplacer(
-		"{file}", base,
+		"{file}", safeFileArg(base),
 		"{path}", resolvedPath,
 		"{stem}", stem,
 		"{dir}", dir,
-		"{output}", outName,
+		"{output}", safeFileArg(outName),
 	)
 
 	bin = cc.Cmd[0]
@@ -157,6 +210,13 @@ func (s *Server) handleCompile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !compileSlots.acquire() {
+		w.Header().Set("Retry-After", "5")
+		writeJSONError(w, http.StatusTooManyRequests, "too many compiles running; retry shortly")
+		return
+	}
+	defer compileSlots.release()
+
 	unlock := lockCompilePath(resolved)
 	defer unlock()
 
@@ -169,29 +229,46 @@ func (s *Server) handleCompile(w http.ResponseWriter, r *http.Request) {
 
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = filepath.Dir(resolved)
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
+	// Run the compiler in its own process group and kill the whole group on timeout or when
+	// the client goes away. latexmk and friends start helpers that would otherwise live on.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 2 * time.Second
+	out := &cappedBuffer{max: maxCompileOutput}
+	cmd.Stdout = out
+	cmd.Stderr = out
 
 	runErr := cmd.Run()
 	var (
 		outMtime int64
 		statErr  error
+		staleErr error
 	)
 	if outputPath != "" {
 		if ofi, serr := os.Stat(outputPath); serr == nil {
-			outMtime = ofi.ModTime().Unix()
+			if ofi.ModTime().Before(fi.ModTime()) {
+				staleErr = fmt.Errorf("output %s is older than source %s (stale output)", filepath.Base(outputPath), filepath.Base(resolved))
+			} else {
+				outMtime = ofi.ModTime().Unix()
+			}
 		} else {
 			statErr = serr
 		}
 	}
 
-	if runErr != nil || statErr != nil {
+	if runErr != nil || statErr != nil || staleErr != nil {
 		msg := "compilation failed"
 		if ctx.Err() == context.DeadlineExceeded {
 			msg = fmt.Sprintf("compilation timed out after %ds", int(timeout.Seconds()))
 		} else if runErr != nil {
 			msg = runErr.Error()
+		} else if staleErr != nil {
+			msg = staleErr.Error()
 		} else if statErr != nil {
 			msg = fmt.Sprintf("expected output %s was not produced", filepath.Base(outputPath))
 		}

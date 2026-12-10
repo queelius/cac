@@ -114,20 +114,19 @@ func (s *Store) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	// A uniquely named temp file (mode 0600) in the same folder, then an atomic rename: two
-	// ntmux processes saving at once no longer write through the same ".tmp" name.
-	f, err := os.CreateTemp(filepath.Dir(s.path), filepath.Base(s.path)+".*.tmp")
+	tmpFile, err := os.CreateTemp(filepath.Dir(s.path), ".meta-*.tmp")
 	if err != nil {
 		return err
 	}
-	tmp := f.Name()
-	_, werr := f.Write(raw)
-	if cerr := f.Close(); werr == nil {
-		werr = cerr
-	}
-	if werr != nil {
+	tmp := tmpFile.Name()
+	if _, err := tmpFile.Write(raw); err != nil {
+		_ = tmpFile.Close()
 		_ = os.Remove(tmp)
-		return werr
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
 	}
 	if err := os.Rename(tmp, s.path); err != nil {
 		_ = os.Remove(tmp)
@@ -426,6 +425,18 @@ func (s *Store) RepointDir(host, oldDir, newDir string) (PinnedDir, error) {
 	}
 	for i := range s.PinnedDirs {
 		if normHost(s.PinnedDirs[i].Host) == h && cleanDir(s.PinnedDirs[i].Dir) == oldKey {
+			// If the destination is already pinned on this host, merge tags and remove the duplicate.
+			for j := range s.PinnedDirs {
+				if j != i && normHost(s.PinnedDirs[j].Host) == h && cleanDir(s.PinnedDirs[j].Dir) == newKey {
+					s.PinnedDirs[j].Tags = NormalizeTags(append(s.PinnedDirs[j].Tags, s.PinnedDirs[i].Tags...))
+					res := s.PinnedDirs[j]
+					s.PinnedDirs = append(s.PinnedDirs[:i], s.PinnedDirs[i+1:]...)
+					if err := s.saveLocked(); err != nil {
+						return PinnedDir{}, err
+					}
+					return res, nil
+				}
+			}
 			oldBase := filepath.Base(oldKey)
 			s.PinnedDirs[i].Dir = newKey
 			if s.PinnedDirs[i].Label == "" || s.PinnedDirs[i].Label == oldBase {

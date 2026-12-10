@@ -103,8 +103,11 @@
     .group-header {
       font-family: var(--mono); font-size: 10.5px; font-weight: 700; text-transform: uppercase;
       letter-spacing: .6px; color: var(--muted); padding: 6px 6px 2px;
-      display: flex; align-items: center; gap: 6px;
+      display: flex; align-items: center; gap: 6px; border-radius: 5px;
     }
+    .group-header.drop-over { background: var(--bg-active); color: var(--accent); outline: 1px dashed var(--accent); }
+    .s-name-link { color: inherit; text-decoration: none; display: block; overflow: hidden; text-overflow: ellipsis; }
+    .s-name-link:hover { text-decoration: underline; }
     .session-item {
       padding: 7px 9px; border-radius: 6px; border: 1px solid transparent;
       cursor: pointer; display: flex; flex-direction: column; gap: 3px;
@@ -494,7 +497,6 @@
         <select id="groupSelect" data-ui-pref="sidebarControls" title="Group sidebar by" style="width:auto;padding:3px 5px;">
           <option value="flat">Flat</option>
           <option value="project">Project</option>
-          <option value="tag">Tag</option>
         </select>
         <select id="sortSelect" data-ui-pref="sidebarControls" title="Sort order (pinned always stay on top)" style="width:auto;padding:3px 5px;">
           <option value="name">A–Z</option>
@@ -542,7 +544,7 @@
           <button data-keys="C-c" class="quick-key" data-ui-pref="quickKeys" title="Send Ctrl-C">Ctrl-C</button>
           <button data-keys="Escape" class="quick-key" data-ui-pref="quickKeys" title="Send Escape">Esc</button>
           <button data-keys="y,Enter" class="quick-key" data-ui-pref="quickKeys" title="Send y + Enter">y↵</button>
-          <button id="btnRestart" data-ui-pref="utilButtons" title="Restart pane">Restart</button>
+          <button id="btnRestart" data-ui-pref="utilButtons" title="Respawn active pane">Respawn</button>
           <button id="btnKill" data-ui-pref="utilButtons" class="danger" title="Kill session">Kill</button>
           <button id="btnReader" title="Workspace PDF / Markdown / Image Preview (Alt+Shift+M)">Preview</button>
           <div class="popover-wrap">
@@ -561,8 +563,8 @@
               <div class="menu-sep"></div>
               <button type="button" class="menu-item" data-menu-click="btnCopyAttach"><span>Copy CLI Attach</span></button>
               <button type="button" class="menu-item" data-menu-click="btnLog"><span>Download Log</span></button>
-              <button type="button" class="menu-item" data-menu-click="btnRestart"><span>Restart Pane</span></button>
-              <button type="button" class="menu-item danger" data-menu-click="btnKill"><span>Kill Session</span></button>
+              <button type="button" class="menu-item" data-menu-click="btnRestart"><span>Respawn Pane…</span></button>
+              <button type="button" class="menu-item danger" data-menu-click="btnKill"><span>Kill Session…</span></button>
             </div>
           </div>
         </div>
@@ -590,8 +592,8 @@
             </div>
 
             <div id="emptyState" class="empty-state">
-              <div style="font-size:15px;color:var(--text);font-weight:600;">ntmux is Not tmux (actually, it is tmux)</div>
-              <div>Start a shell in 1 click, or run <code>tmux new -s mytask</code> from any terminal:</div>
+              <div id="emptyTitle" style="font-size:15px;color:var(--text);font-weight:600;">ntmux is Not tmux (actually, it is tmux)</div>
+              <div id="emptyDesc">Start a shell in 1 click, or run <code>tmux new -s mytask</code> from any terminal:</div>
               <div><button id="btnEmptyShell" class="primary" style="padding:7px 14px;font-size:13px;">+ Open New Shell</button></div>
             </div>
           </div>
@@ -704,6 +706,12 @@
 <script>
 (() => {
   const ASSET_BASE = '/static/__NTMUX_ASSET_V__/';
+  // Inline images open full size in a new tab. One delegated listener replaces the inline
+  // click-handler attributes, which the Content-Security-Policy does not allow.
+  document.addEventListener('click', (e) => {
+    const img = e.target && e.target.closest ? e.target.closest('img.cac-inline-img') : null;
+    if (img && img.src) window.open(img.src, '_blank', 'noopener');
+  });
   // KaTeX + marked are only needed by the preview drawer, so load them on first use.
   let previewLibsPromise = null;
   function loadPreviewLibs() {
@@ -760,7 +768,7 @@
     activePaneIdx: 0,
     panes: [makePane(0), makePane(1)],
     sortBy: localStorage.getItem('cac_sort') || 'name',
-    groupBy: localStorage.getItem('cac_group') || 'flat', // 'flat' | 'project' | 'tag'
+    groupBy: (localStorage.getItem('cac_group') === 'tag' ? 'project' : (localStorage.getItem('cac_group') || 'flat')), // 'flat' | 'project'
     activeTagFilter: '',
     notifyEnabled: localStorage.getItem('cac_notify') === '1',
     uiDefaults: {},
@@ -772,13 +780,12 @@
     previewPath: '',
     previewMtime: 0,
     previewCwd: '',
+    previewReqSeq: 0,
     autoCompile: localStorage.getItem('ntmux_auto_compile') === '1',
     compileViewMode: 'output',
     compiling: false,
     lastCompiledMtime: {},
-    lastCompiler: '',
-    compileLog: '',
-    compileError: '',
+    compileStateByPath: {},
     authRequired: false,
     presets: {},
     hosts: ['local'],
@@ -790,6 +797,7 @@
     initialized: false,
     routeInitialized: false,
     applyingRoute: false,
+    missingSessionId: '',
     paletteItems: [],
     paletteIdx: 0,
     promptHistory: JSON.parse(localStorage.getItem('cac_prompt_history') || '[]'),
@@ -839,6 +847,11 @@
 
   function escHTML(s) {
     return String(s || '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+  }
+
+  // Detected "remote" links come from text printed in a pane: only plain http(s) may become a link.
+  function isHttpURL(u) {
+    return typeof u === 'string' && /^https?:\/\/[^\s"'<>`]+$/i.test(u);
   }
 
   function shortPath(p) {
@@ -1050,7 +1063,7 @@
     const selCls = s.id === selectedId() ? 'selected' : ((s.id === primaryId || s.id === secondaryId) ? 'secondary' : '');
     const waitCls = s.status === 'waiting' ? 'waiting' : '';
     const hostTag = s.host !== 'local' ? `<span class="s-tag remote">@${escHTML(s.host)}</span>` : '';
-    const remoteIcon = s.remote_url ? `<span title="Remote URL detected" style="color:var(--working);font-size:11px;">↗</span>` : '';
+    const remoteIcon = isHttpURL(s.remote_url) ? `<span title="Remote URL detected" style="color:var(--working);font-size:11px;">↗</span>` : '';
     const tail = (s.tail && s.tail.length) ? s.tail[s.tail.length - 1] : '';
     const branch = s.git_branch ? `⎇ ${escHTML(s.git_branch)}` : '';
     const pinCls = s.pinned ? 'pinned' : '';
@@ -1070,14 +1083,15 @@
     const subLine = s.note
       ? `<div class="s-tail note">${escHTML(s.note)}</div>`
       : `<div class="s-tail">${tail ? escHTML(tail) : '&nbsp;'}</div>`;
+    const dragAttr = state.groupBy === 'project' ? ' draggable="true"' : '';
     return `
-      <div class="session-item ${selCls} ${waitCls}" data-id="${escHTML(s.id)}">
+      <div class="session-item ${selCls} ${waitCls}" data-id="${escHTML(s.id)}"${dragAttr}>
         <div class="s-row">
           <span class="dot ${escHTML(s.status)}" title="${escHTML(s.status)}"></span>
-          <span class="s-name">${escHTML(s.name)}</span>
+          <a class="s-name s-name-link" href="/s/${encodeURIComponent(s.id)}" data-session-link="${escHTML(s.id)}">${escHTML(s.name)}</a>
           ${unreadHTML}${remoteIcon}${hostTag}
           <span class="s-tag">${escHTML(s.agent || s.command)}</span>
-          <button class="pin-btn ${pinCls}" data-pin="${escHTML(s.id)}" data-pinned="${s.pinned ? '1' : '0'}" title="${s.pinned ? 'Unpin' : 'Pin to top'}">${pinIcon}</button>
+          <button class="pin-btn ${pinCls}" data-pin="${escHTML(s.id)}" data-pinned="${s.pinned ? '1' : '0'}" title="${s.pinned ? 'Unfavorite session' : 'Favorite session (pin to top)'}">${pinIcon}</button>
         </div>
         <div class="s-meta">
           <span>${escHTML(shortPath(s.cwd))}</span>
@@ -1120,23 +1134,7 @@
       const keys = [...groups.keys()].sort();
       nextHTML = keys.map((k) => {
         const rows = groups.get(k);
-        return `<div class="group-header"><span>${escHTML(k)}</span><span style="opacity:.6;">(${rows.length})</span></div>`
-          + rows.map((s) => renderSessionRowHTML(s, primaryId, secondaryId)).join('');
-      }).join('');
-    } else if (state.groupBy === 'tag') {
-      const groups = new Map();
-      for (const s of list) {
-        const tags = (s.tags && s.tags.length) ? s.tags : ['untagged'];
-        for (const t of tags) {
-          if (!groups.has(t)) groups.set(t, []);
-          groups.get(t).push(s);
-        }
-      }
-      const keys = [...groups.keys()].sort((a, b) => (a === 'untagged' ? 1 : b === 'untagged' ? -1 : a.localeCompare(b)));
-      nextHTML = keys.map((k) => {
-        const rows = groups.get(k);
-        const title = k === 'untagged' ? 'untagged' : '#' + k;
-        return `<div class="group-header"><span>${escHTML(title)}</span><span style="opacity:.6;">(${rows.length})</span></div>`
+        return `<div class="group-header" data-drop-project="${escHTML(k)}" title="Drop a session here to move it to project ${escHTML(k)}"><span>${escHTML(k)}</span><span style="opacity:.6;">(${rows.length})</span></div>`
           + rows.map((s) => renderSessionRowHTML(s, primaryId, secondaryId)).join('');
       }).join('');
     } else {
@@ -1180,10 +1178,41 @@
         });
       });
       container.querySelectorAll('.session-item').forEach((el) => {
-        el.addEventListener('click', () => {
+        el.addEventListener('click', (e) => {
+          if (e.target.closest('a') && (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0)) return;
+          if (e.target.closest('a')) e.preventDefault();
           if (state.view === 'grid' || state.view === 'dash') setView('focus');
           selectSessionInPane(state.activePaneIdx, el.dataset.id);
           if (window.innerWidth <= 820) setSidebarCollapsed(true);
+        });
+        if (el.draggable) {
+          el.addEventListener('dragstart', (e) => {
+            e.dataTransfer.setData('text/x-ntmux-session', el.dataset.id);
+            e.dataTransfer.effectAllowed = 'move';
+          });
+        }
+      });
+      container.querySelectorAll('[data-drop-project]').forEach((hdr) => {
+        hdr.addEventListener('dragover', (e) => {
+          if (e.dataTransfer && e.dataTransfer.types.includes('text/x-ntmux-session')) {
+            e.preventDefault();
+            hdr.classList.add('drop-over');
+          }
+        });
+        hdr.addEventListener('dragleave', () => hdr.classList.remove('drop-over'));
+        hdr.addEventListener('drop', async (e) => {
+          hdr.classList.remove('drop-over');
+          const sid = e.dataTransfer && e.dataTransfer.getData('text/x-ntmux-session');
+          const targetProj = hdr.dataset.dropProject;
+          if (!sid || !targetProj) return;
+          e.preventDefault();
+          try {
+            await api(`/api/sessions/${encodeURIComponent(sid)}/project`, {
+              method: 'POST', body: JSON.stringify({ project: targetProj }),
+            });
+            await refreshSessions();
+            showToast(`Moved ${sid} → ${targetProj}`);
+          } catch (err) { showToast(err.message); }
         });
       });
     }
@@ -1208,6 +1237,13 @@
     if (!s) {
       $('termBar').style.display = 'none';
       $('composerDock').style.display = 'none';
+      if (state.missingSessionId) {
+        $('emptyTitle').textContent = `Session "${state.missingSessionId}" is unavailable`;
+        $('emptyDesc').textContent = 'It is not running or its host is unreachable. Pick another session from the sidebar, or wait for it to reconnect.';
+      } else {
+        $('emptyTitle').textContent = 'ntmux is Not tmux (actually, it is tmux)';
+        $('emptyDesc').innerHTML = 'Start a shell in 1 click, or run <code>tmux new -s mytask</code> from any terminal:';
+      }
       $('emptyState').style.display = 'flex';
       return;
     }
@@ -1219,8 +1255,9 @@
     $('activeAgent').textContent = s.agent || s.command;
 
     const remEl = $('activeRemote');
-    if (s.remote_url) {
+    if (isHttpURL(s.remote_url)) {
       remEl.href = s.remote_url;
+      remEl.title = 'Open detected remote-control URL: ' + s.remote_url;
       remEl.style.display = 'inline-block';
     } else {
       remEl.style.display = 'none';
@@ -1473,6 +1510,11 @@
       const files = e.dataTransfer && e.dataTransfer.files;
       if (!files || files.length === 0) return;
       e.preventDefault();
+      const targetSess = state.sessions.find((x) => x.id === pane.sessionId);
+      if (targetSess && targetSess.host && targetSess.host !== 'local') {
+        showToast('Image upload is local-only (remote host cannot read hub /tmp paths)');
+        return;
+      }
       for (const file of files) {
         if (!file.type || !file.type.startsWith('image/')) continue;
         try {
@@ -1562,6 +1604,7 @@
 
   function selectSessionInPane(paneIdx, id) {
     if (!id) return;
+    if (paneIdx === 0) state.missingSessionId = '';
     const pane = state.panes[paneIdx];
     const changed = pane.sessionId !== id;
     pane.sessionId = id;
@@ -1626,24 +1669,30 @@
 
   // Workspace File Preview Drawer: native vector .pdf (auto-reloads on pdflatex rebuild!),
   // clean .md with KaTeX math, zoomable images, .tex source, and optional terminal capture fallback.
-  async function loadPreviewFileList(forceSelect = false) {
-    const s = state.sessions.find((x) => x.id === selectedId());
+  async function loadPreviewFileList(forceSelect = false, reqSeq = ++state.previewReqSeq) {
+    const expectedId = selectedId();
+    const s = state.sessions.find((x) => x.id === expectedId);
     const sel = $('previewFileSelect');
     if (!s || !s.cwd || s.host !== 'local') {
       state.previewFiles = [];
       sel.innerHTML = `<option value="__screen__">Terminal capture (fallback)</option>`;
       state.previewPath = '__screen__';
-      return;
+      return true;
     }
     const cwdChanged = state.previewCwd !== s.cwd;
-    state.previewCwd = s.cwd;
+    let nextFiles = [];
+    let nextCompilers = null;
     try {
       const res = await api(`/api/files?dir=${encodeURIComponent(s.cwd)}`);
-      state.previewFiles = res.files || [];
-      if (res.compilers) state.previewCompilers = res.compilers;
+      nextFiles = res.files || [];
+      if (res.compilers) nextCompilers = res.compilers;
     } catch {
-      state.previewFiles = [];
+      nextFiles = [];
     }
+    if (reqSeq !== state.previewReqSeq || selectedId() !== expectedId) return false;
+    state.previewCwd = s.cwd;
+    state.previewFiles = nextFiles;
+    if (nextCompilers) state.previewCompilers = nextCompilers;
 
     const badge = (ext) => {
       if (ext === '.pdf') return '[PDF] ';
@@ -1669,6 +1718,7 @@
     }
     sel.value = state.previewPath;
     if (state.readerOpen) syncURL(true);
+    return true;
   }
 
   async function compilePreviewFile(srcPath, mtime) {
@@ -1686,13 +1736,17 @@
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.ok) {
-        state.compileError = (data.error || `HTTP ${res.status}`) + (data.log ? '\n\n' + data.log : '');
-        state.compileLog = '';
-        state.lastCompiler = data.compiler || '';
+        state.compileStateByPath[srcPath] = {
+          error: (data.error || `HTTP ${res.status}`) + (data.log ? '\n\n' + data.log : ''),
+          log: '',
+          compiler: data.compiler || '',
+        };
       } else {
-        state.compileError = '';
-        state.compileLog = data.log || '';
-        state.lastCompiler = data.compiler || '';
+        state.compileStateByPath[srcPath] = {
+          error: '',
+          log: data.log || '',
+          compiler: data.compiler || '',
+        };
         if (data.output_path) {
           state.compileViewMode = 'output';
           const outPath = data.output_path;
@@ -1703,46 +1757,57 @@
         }
       }
     } catch (err) {
-      state.compileError = err.message;
+      state.compileStateByPath[srcPath] = { error: err.message, log: '', compiler: '' };
     } finally {
       state.compiling = false;
-      refreshReader(true);
+      if (state.previewPath === srcPath) refreshReader(true);
     }
   }
 
   async function refreshReader(force = false) {
+    const reqSeq = ++state.previewReqSeq;
+    const expectedId = selectedId();
+    const isStale = () => reqSeq !== state.previewReqSeq || selectedId() !== expectedId;
     const body = $('readerBody');
     const pop = $('btnPreviewPopout');
-    await loadPreviewFileList(false);
+    const ok = await loadPreviewFileList(false, reqSeq);
+    if (!ok || isStale()) return;
 
     const target = state.previewPath || '__screen__';
     if (target === '__screen__') {
       body.classList.remove('pdf-mode');
       pop.style.display = 'none';
-      const id = selectedId();
-      if (!id) { body.innerHTML = '<p style="color:var(--muted);">Select a session.</p>'; return; }
+      if (!expectedId) { body.innerHTML = '<p style="color:var(--muted);">Select a session.</p>'; return; }
       try {
-        const res = await api(`/api/sessions/${encodeURIComponent(id)}/screen?lines=400&clean=1`);
+        const res = await api(`/api/sessions/${encodeURIComponent(expectedId)}/screen?lines=400&clean=1`);
+        if (isStale()) return;
         const raw = res.text || '';
         const html = await renderReaderMarkup(raw);
+        if (isStale()) return;
         const atBottom = (body.scrollHeight - body.scrollTop - body.clientHeight) < 60;
         body.innerHTML = html;
         if (atBottom) body.scrollTop = body.scrollHeight;
       } catch (err) {
-        body.innerHTML = `<p style="color:var(--exited);">${escHTML(err.message)}</p>`;
+        if (!isStale()) body.innerHTML = `<p style="color:var(--exited);">${escHTML(err.message)}</p>`;
       }
       return;
     }
 
     const meta = state.previewFiles.find((f) => f.path === target);
     const mtime = meta ? meta.mtime : Date.now();
-    if (!force && mtime === state.previewMtime && body.dataset.renderedPath === target) {
-      return; // File unchanged — skip reload so PDF scroll position stays rock-solid!
+    const ext = (meta && meta.ext) || ('.' + target.split('.').pop().toLowerCase());
+    const compilerCfgForKey = state.previewCompilers[ext];
+    const siblingOutPath = (compilerCfgForKey && compilerCfgForKey.output_ext)
+      ? (target.slice(0, -ext.length) + compilerCfgForKey.output_ext)
+      : '';
+    const siblingOutMeta = siblingOutPath ? state.previewFiles.find((f) => f.path === siblingOutPath) : null;
+    const renderKey = `${mtime}:${siblingOutMeta ? siblingOutMeta.mtime : 0}`;
+    if (!force && renderKey === state.previewMtime && body.dataset.renderedPath === target) {
+      return; // Source & compiled output both unchanged — skip reload so PDF scroll position stays rock-solid!
     }
-    state.previewMtime = mtime;
+    state.previewMtime = renderKey;
     body.dataset.renderedPath = target;
 
-    const ext = (meta && meta.ext) || ('.' + target.split('.').pop().toLowerCase());
     const fileURL = `/api/file?path=${encodeURIComponent(target)}&v=${mtime}`;
     pop.href = fileURL;
     pop.style.display = 'inline-block';
@@ -1755,7 +1820,7 @@
 
     body.classList.remove('pdf-mode');
     if (['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg'].includes(ext)) {
-      body.innerHTML = `<div style="text-align:center;"><img class="cac-inline-img" style="margin:0 auto;" src="${escHTML(fileURL)}" onclick="window.open(this.src,'_blank')" /></div>`;
+      body.innerHTML = `<div style="text-align:center;"><img class="cac-inline-img" style="margin:0 auto;" src="${escHTML(fileURL)}" /></div>`;
       return;
     }
 
@@ -1763,9 +1828,12 @@
       const res = await fetch(fileURL, { credentials: 'same-origin' });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const txt = await res.text();
+      if (isStale()) return;
       const compilerCfg = state.previewCompilers[ext];
       if (ext === '.md' || ext === '.markdown') {
-        body.innerHTML = await renderReaderMarkup(txt);
+        const rendered = await renderReaderMarkup(txt);
+        if (isStale()) return;
+        body.innerHTML = rendered;
       } else if (compilerCfg) {
         const outExt = compilerCfg.output_ext || '';
         const outPath = outExt ? (target.slice(0, -ext.length) + outExt) : '';
@@ -1781,16 +1849,17 @@
         const outURL = outPath ? `/api/file?path=${encodeURIComponent(outPath)}&v=${outMeta ? outMeta.mtime : mtime}` : '';
         if (showOut && outURL) pop.href = outURL;
 
+        const cState = state.compileStateByPath[target] || { error: '', log: '', compiler: '' };
         body.classList.add('pdf-mode');
-        const errHTML = state.compileError
-          ? `<pre style="margin:0;padding:8px 10px;background:rgba(248,81,73,.12);color:var(--exited);border-bottom:1px solid var(--border);max-height:160px;overflow:auto;font-size:11px;flex-shrink:0;">${escHTML(state.compileError)}</pre>`
-          : (!outPath && state.compileLog
-            ? `<pre style="margin:0;padding:8px 10px;background:var(--bg);color:var(--text);border-bottom:1px solid var(--border);max-height:160px;overflow:auto;font-size:11px;flex-shrink:0;">${escHTML(state.compileLog)}</pre>`
+        const errHTML = cState.error
+          ? `<pre style="margin:0;padding:8px 10px;background:rgba(248,81,73,.12);color:var(--exited);border-bottom:1px solid var(--border);max-height:160px;overflow:auto;font-size:11px;flex-shrink:0;">${escHTML(cState.error)}</pre>`
+          : (!outPath && cState.log
+            ? `<pre style="margin:0;padding:8px 10px;background:var(--bg);color:var(--text);border-bottom:1px solid var(--border);max-height:160px;overflow:auto;font-size:11px;flex-shrink:0;">${escHTML(cState.log)}</pre>`
             : '');
         const outLabel = outExt ? outExt.slice(1).toUpperCase() : 'Output';
         const statusText = state.compiling
           ? 'Compiling…'
-          : (state.compileError ? 'Compile failed' : (hasOutput ? `${state.lastCompiler || outLabel} · ready` : (state.lastCompiler ? `${state.lastCompiler} · ok` : 'Not compiled yet')));
+          : (cState.error ? 'Compile failed' : (hasOutput ? `${cState.compiler || outLabel} · ready` : (cState.compiler ? `${cState.compiler} · ok` : 'Not compiled yet')));
         const toolbar = `
           <div style="display:flex;align-items:center;gap:6px;padding:6px 10px;border-bottom:1px solid var(--border);background:var(--bg-panel);flex-shrink:0;flex-wrap:wrap;">
             <button id="btnCompileFile" class="primary" ${state.compiling ? 'disabled' : ''}>${state.compiling ? 'Compiling…' : `Compile${outExt ? ' ' + outLabel : ''}`}</button>
@@ -1806,17 +1875,20 @@
           if (outExt === '.pdf') {
             content = `<iframe class="reader-pdf-frame" style="flex:1;min-height:0;" src="${escHTML(outURL)}#view=FitH"></iframe>`;
           } else if (['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg'].includes(outExt)) {
-            content = `<div style="flex:1;min-height:0;overflow:auto;padding:12px;text-align:center;"><img class="cac-inline-img" style="margin:0 auto;" src="${escHTML(outURL)}" onclick="window.open(this.src,'_blank')" /></div>`;
+            content = `<div style="flex:1;min-height:0;overflow:auto;padding:12px;text-align:center;"><img class="cac-inline-img" style="margin:0 auto;" src="${escHTML(outURL)}" /></div>`;
           } else {
             const oRes = await fetch(outURL, { credentials: 'same-origin' });
             const oTxt = oRes.ok ? await oRes.text() : '';
+            if (isStale()) return;
             const rendered = (outExt === '.md' || outExt === '.markdown') ? await renderReaderMarkup(oTxt) : `<pre>${escHTML(oTxt)}</pre>`;
+            if (isStale()) return;
             content = `<div style="flex:1;min-height:0;overflow:auto;padding:12px;">${rendered}</div>`;
           }
         }
+        if (isStale()) return;
         body.innerHTML = `<div style="display:flex;flex-direction:column;height:100%;min-height:0;">${toolbar}${errHTML}${content}</div>`;
 
-        $('btnCompileFile').addEventListener('click', () => { state.compileError = ''; compilePreviewFile(target, mtime); });
+        $('btnCompileFile').addEventListener('click', () => { state.compileStateByPath[target] = { error: '', log: '', compiler: '' }; compilePreviewFile(target, mtime); });
         $('cbAutoCompile').addEventListener('change', (e) => {
           state.autoCompile = e.target.checked;
           localStorage.setItem('ntmux_auto_compile', state.autoCompile ? '1' : '0');
@@ -1917,7 +1989,7 @@
       byStatus[s.status] = (byStatus[s.status] || 0) + 1;
       byProject[s.project || 'other'] = (byProject[s.project || 'other'] || 0) + 1;
       hosts.add(s.host || 'local');
-      if (s.remote_url) remotes.push(s);
+      if (isHttpURL(s.remote_url)) remotes.push(s);
     }
 
     const rank = { waiting: 0, working: 1, idle: 2, exited: 3 };
@@ -1942,6 +2014,13 @@
       </div>
     `).join('') || `<span style="color:var(--muted);">None</span>`;
 
+    const hostErrBanner = (state.hostErrors && state.hostErrors.length)
+      ? `<div class="dash-box" style="grid-column:1 / -1;border-color:var(--exited);">
+          <h3 style="color:var(--exited);">Unreachable Hosts</h3>
+          ${state.hostErrors.map((e) => `<div class="bar-row"><strong style="font-family:var(--mono);">${escHTML(e.host)}</strong><span style="color:var(--muted);">${escHTML(e.error)}</span></div>`).join('')}
+        </div>`
+      : '';
+
     dv.innerHTML = `
       <div class="dash-kpis">
         <div class="kpi"><div class="kpi-num">${total}</div><div class="kpi-label">Sessions</div></div>
@@ -1952,6 +2031,7 @@
       </div>
 
       <div class="dash-grid">
+        ${hostErrBanner}
         <div class="dash-box" style="grid-column:1 / -1;">
           <h3>Sessions <span style="font-weight:400;text-transform:none;opacity:.7;">(click to open · Ctrl+click for new tab)</span></h3>
           ${sessionRows}
@@ -1959,7 +2039,7 @@
         <div class="dash-box"><h3>By Project</h3>${projRows}</div>
         <div class="dash-box">
           <h3>Remote Control URLs</h3>
-          ${remotes.length ? remotes.map((s) => `<div class="bar-row"><span>${escHTML(s.id)}</span><a class="remote-link" href="${escHTML(s.remote_url)}" target="_blank" rel="noopener">↗ Open</a></div>`).join('') : '<span style="color:var(--muted);">None detected.</span>'}
+          ${remotes.length ? remotes.map((s) => `<div class="bar-row"><span>${escHTML(s.id)}</span><a class="remote-link" href="${escHTML(s.remote_url)}" title="${escHTML(s.remote_url)}" target="_blank" rel="noopener noreferrer">↗ Open</a></div>`).join('') : '<span style="color:var(--muted);">None detected.</span>'}
         </div>
       </div>
     `;
@@ -2002,6 +2082,8 @@
       if (state.panes[1].sessionId) qs.set('b', state.panes[1].sessionId);
     } else if (state.panes[0].sessionId) {
       path = '/s/' + encodeURIComponent(state.panes[0].sessionId);
+    } else if (state.missingSessionId) {
+      path = '/s/' + encodeURIComponent(state.missingSessionId);
     }
     if (state.readerOpen && (state.view === 'focus' || state.view === 'split')) {
       const f = state.previewFiles.find((x) => x.path === state.previewPath);
@@ -2025,16 +2107,40 @@
       const has = (id) => id && state.sessions.some((s) => s.id === id);
       const firstId = state.sessions.length ? sortList(state.sessions)[0].id : '';
       if (route.view === 'dash' || route.view === 'grid') {
+        state.missingSessionId = '';
         setView(route.view);
       } else if (route.view === 'split') {
-        const a = has(route.a) ? route.a : (state.panes[0].sessionId || firstId);
-        if (a) selectSessionInPane(0, a);
+        state.missingSessionId = '';
         setView('split');
-        if (has(route.b)) selectSessionInPane(1, route.b);
+        if (route.a) {
+          if (has(route.a)) selectSessionInPane(0, route.a);
+          else { state.panes[0].sessionId = null; disconnectPane(state.panes[0]); }
+        } else if (!state.panes[0].sessionId && firstId) {
+          selectSessionInPane(0, firstId);
+        }
+        if (route.b) {
+          if (has(route.b)) selectSessionInPane(1, route.b);
+          else { state.panes[1].sessionId = null; disconnectPane(state.panes[1]); }
+        }
+        renderSidebar();
+        updateActiveBar();
       } else {
         setView('focus');
-        const target = has(route.id) ? route.id : firstId;
-        if (target) selectSessionInPane(0, target);
+        if (route.id) {
+          if (has(route.id)) {
+            state.missingSessionId = '';
+            selectSessionInPane(0, route.id);
+          } else {
+            state.missingSessionId = route.id;
+            state.panes[0].sessionId = null;
+            disconnectPane(state.panes[0]);
+            renderSidebar();
+            updateActiveBar();
+          }
+        } else {
+          state.missingSessionId = '';
+          if (firstId) selectSessionInPane(0, firstId);
+        }
       }
       if (route.preview && (route.view === 'focus' || route.view === 'split')) {
         if (route.preview !== '1') {
@@ -2284,6 +2390,17 @@
       syncURL(true);
       return;
     }
+    if (state.missingSessionId) {
+      if (state.sessions.some((s) => s.id === state.missingSessionId)) {
+        const recovered = state.missingSessionId;
+        state.missingSessionId = '';
+        selectSessionInPane(0, recovered);
+      } else {
+        renderSidebar();
+        updateActiveBar();
+      }
+      return;
+    }
     if (!state.panes[0].sessionId && state.sessions.length > 0 && state.view !== 'grid' && state.view !== 'dash') {
       selectSessionInPane(0, sortList(state.sessions)[0].id);
     } else {
@@ -2397,9 +2514,13 @@
     { key: 'sidebarControls', cfg: 'sidebar_controls', label: 'Sidebar group & sort',     desc: 'Flat/Project/Tag and sort dropdowns',         defaultVal: false },
   ];
 
+  function readUIPrefOverrides() {
+    try { return JSON.parse(localStorage.getItem('ntmux_ui_prefs') || '{}') || {}; }
+    catch { return {}; }
+  }
+
   function loadUIPrefs() {
-    let saved = {};
-    try { saved = JSON.parse(localStorage.getItem('ntmux_ui_prefs') || '{}') || {}; } catch {}
+    const saved = readUIPrefOverrides();
     const d = state.uiDefaults || {};
     const out = {};
     for (const p of UI_PREF_SCHEMA) {
@@ -2434,8 +2555,10 @@
   }
 
   function setUIPref(key, val) {
-    state.uiPrefs[key] = !!val;
-    localStorage.setItem('ntmux_ui_prefs', JSON.stringify(state.uiPrefs));
+    const overrides = readUIPrefOverrides();
+    overrides[key] = !!val;
+    localStorage.setItem('ntmux_ui_prefs', JSON.stringify(overrides));
+    state.uiPrefs = loadUIPrefs();
     applyUIPrefs();
     renderUIPrefs();
     if (key === 'composer' && val) {
@@ -2935,22 +3058,29 @@
   $('promptForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const id = selectedId();
+    const draftText = promptInput.value;
     const imgPrefix = state.pendingImages.map((i) => i.path).join(' ');
-    const txt = [imgPrefix, promptInput.value].filter(Boolean).join('\n').trim();
+    const txt = [imgPrefix, draftText].filter(Boolean).join('\n').trim();
     if (!id || !txt) return;
-    state.promptHistory.push(promptInput.value);
-    if (state.promptHistory.length > 50) state.promptHistory.shift();
-    localStorage.setItem('cac_prompt_history', JSON.stringify(state.promptHistory));
-    state.historyCursor = -1;
-    promptInput.value = '';
-    state.pendingImages = [];
-    renderPendingImages();
-    resizePrompt();
+    const submitBtn = e.target.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
     try {
       await api(`/api/sessions/${encodeURIComponent(id)}/send`, {
         method: 'POST', body: JSON.stringify({ text: txt, enter: true }),
       });
-    } catch (err) { showToast(err.message); }
+      state.promptHistory.push(draftText);
+      if (state.promptHistory.length > 50) state.promptHistory.shift();
+      localStorage.setItem('cac_prompt_history', JSON.stringify(state.promptHistory));
+      state.historyCursor = -1;
+      if (promptInput.value === draftText) promptInput.value = '';
+      state.pendingImages = [];
+      renderPendingImages();
+      resizePrompt();
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
   });
 
   document.querySelectorAll('.quick-key').forEach((btn) => {
@@ -3007,20 +3137,26 @@
   $('btnRestart').addEventListener('click', async () => {
     const id = selectedId();
     if (!id) return;
+    if (!confirm(`Respawn active pane in ${id}? This terminates the running process.`)) return;
     try {
       await api(`/api/sessions/${encodeURIComponent(id)}/restart`, { method: 'POST' });
-      showToast(`Restarted ${id}`);
+      showToast(`Respawned pane in ${id}`);
     } catch (err) { showToast(err.message); }
   });
 
   $('btnKill').addEventListener('click', async () => {
-    const id = selectedId();
+    const targetPane = activePane();
+    const id = targetPane.sessionId;
     if (!id) return;
-    if (!confirm(`Kill session ${id}?`)) return;
+    const s = state.sessions.find((x) => x.id === id);
+    const hostNote = (s && s.host && s.host !== 'local') ? ` on host ${s.host}` : '';
+    if (!confirm(`Kill tmux session "${id}"${hostNote}?`)) return;
     try {
       await api(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
-      disconnectPane(activePane());
-      activePane().sessionId = null;
+      if (targetPane.sessionId === id) {
+        disconnectPane(targetPane);
+        targetPane.sessionId = null;
+      }
       await refreshSessions();
       showToast(`Killed ${id}`);
     } catch (err) { showToast(err.message); }

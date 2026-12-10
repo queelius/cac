@@ -114,11 +114,17 @@ func GenerateToken() string {
 	return hex.EncodeToString(b)
 }
 
+// clientIP returns the address failed logins are counted against.
+//
+// Behind a trusted reverse proxy the address is the LAST entry of X-Forwarded-For: that is the
+// one the proxy itself appended. Earlier entries are whatever the client sent, so using the
+// first one let a client pick a fresh "address" for every guess and never be throttled.
 func (s *Server) clientIP(r *http.Request) string {
 	if s.Cfg.TrustProxy {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			if first := strings.TrimSpace(strings.Split(xff, ",")[0]); first != "" {
-				return first
+		if vals := r.Header.Values("X-Forwarded-For"); len(vals) > 0 {
+			parts := strings.Split(vals[len(vals)-1], ",")
+			if last := strings.TrimSpace(parts[len(parts)-1]); last != "" {
+				return last
 			}
 		}
 		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
@@ -151,39 +157,97 @@ func (s *Server) expectedCookieValue() string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
+// unguessableTokenLen is the token length from which guessing is not a realistic attack
+// (`ntmux token` prints 64 hex characters). The lockout exists to slow the guessing of short
+// tokens; for a long one it only helps whoever wants to lock the owner out.
+const unguessableTokenLen = 32
+
+func (s *Server) hasValidCookie(r *http.Request) bool {
+	c, err := r.Cookie(sessionCookieName)
+	if err != nil || c.Value == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(c.Value), []byte(s.expectedCookieValue())) == 1
+}
+
+func (s *Server) hasValidBearer(r *http.Request) bool {
+	auth := r.Header.Get("Authorization")
+	if !strings.HasPrefix(auth, "Bearer ") {
+		return false
+	}
+	return s.tokenMatches(strings.TrimPrefix(auth, "Bearer "))
+}
+
+func (s *Server) tokenMatches(tok string) bool {
+	return subtle.ConstantTimeCompare([]byte(tok), []byte(s.Cfg.Token)) == 1
+}
+
 func (s *Server) isAuthenticated(r *http.Request) bool {
 	if s.Cfg.Token == "" {
 		return true
 	}
 	// 1. Authorization: Bearer <token> (for curl, scripts, and agentic LLMs)
-	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
-		tok := strings.TrimPrefix(auth, "Bearer ")
-		if subtle.ConstantTimeCompare([]byte(tok), []byte(s.Cfg.Token)) == 1 {
-			return true
-		}
-	}
 	// 2. HttpOnly SameSite=Strict session cookie (for browsers — zero ?token= URL leaks!)
-	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
-		if subtle.ConstantTimeCompare([]byte(c.Value), []byte(s.expectedCookieValue())) == 1 {
-			return true
-		}
+	return s.hasValidBearer(r) || s.hasValidCookie(r)
+}
+
+// guessAllowed reports whether a token guess from ip may be checked right now. While an address
+// is locked out, guesses are refused unchecked, unless the configured token is too long to guess.
+func (s *Server) guessAllowed(ip string, now time.Time) (bool, time.Duration) {
+	blocked, retry := s.limiter.isBlocked(ip, now)
+	if blocked && len(s.Cfg.Token) < unguessableTokenLen {
+		return false, retry
 	}
+	return true, retry
+}
+
+// authenticate lets a request through when it carries a valid session cookie or bearer token,
+// and answers 401 or 429 itself otherwise.
+//
+// The old order was: locked-out address first, credentials second. Behind a tunnel or reverse
+// proxy every visitor shares one address, so ten bad guesses from anyone locked the owner out
+// of a working session for five minutes, and kept doing so for as long as the guesses came.
+// Now a session cookie is always honoured (it is a 256-bit HMAC, guessing it is not an attack),
+// and the lockout only applies to requests that fail.
+func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) bool {
+	if s.hasValidCookie(r) {
+		return true
+	}
+	ip := s.clientIP(r)
+	now := time.Now()
+	allowed, retry := s.guessAllowed(ip, now)
+	if allowed && s.hasValidBearer(r) {
+		return true
+	}
+	if blocked, _ := s.limiter.isBlocked(ip, now); blocked {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(retry.Seconds())))
+		writeJSONError(w, http.StatusTooManyRequests, "too many failed auth attempts; try again later")
+		return false
+	}
+	if r.Header.Get("Authorization") != "" {
+		s.limiter.recordFail(ip, now)
+	}
+	writeJSONError(w, http.StatusUnauthorized, "unauthorized: login or provide Authorization: Bearer <token>")
 	return false
 }
 
-// checkWSOrigin enforces strict Same-Origin on WebSocket upgrades to prevent
-// Cross-Site WebSocket Hijacking (CSWSH) when authenticated via cookies.
+// checkWSOrigin enforces strict Same-Origin (scheme + host) on WebSocket upgrades and
+// browser state-changing requests to prevent CSWSH and cross-origin CSRF.
 func (s *Server) checkWSOrigin(r *http.Request) bool {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
-		// Non-browser WebSocket clients (Go/Python/curl) do not send Origin.
+		// Non-browser clients (Go/Python/curl) do not send Origin.
 		return true
 	}
 	u, err := url.Parse(origin)
 	if err != nil || u.Host == "" {
 		return false
 	}
-	if strings.EqualFold(u.Host, r.Host) {
+	wantScheme := "http"
+	if s.isHTTPS(r) {
+		wantScheme = "https"
+	}
+	if strings.EqualFold(u.Scheme, wantScheme) && strings.EqualFold(u.Host, r.Host) {
 		return true
 	}
 	for _, allowed := range s.Cfg.AllowedOrigins {
@@ -192,6 +256,29 @@ func (s *Server) checkWSOrigin(r *http.Request) bool {
 		}
 	}
 	return false
+}
+
+// checkMutationOrigin protects cookie-authenticated state-changing requests from cross-origin CSRF.
+func (s *Server) checkMutationOrigin(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	// Explicit Bearer-token requests are not vulnerable to ambient browser cookie CSRF.
+	if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+		return true
+	}
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs == "cross-site" {
+		// Allow only if Origin is explicitly allowlisted.
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		for _, allowed := range s.Cfg.AllowedOrigins {
+			if origin != "" && strings.EqualFold(strings.TrimSpace(allowed), origin) {
+				return true
+			}
+		}
+		return false
+	}
+	return s.checkWSOrigin(r)
 }
 
 // withSecurityHeaders wraps all responses with defensive HTTP headers.
@@ -240,11 +327,6 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	ip := s.clientIP(r)
 	now := time.Now()
-	if blocked, retry := s.limiter.isBlocked(ip, now); blocked {
-		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(retry.Seconds())))
-		writeJSONError(w, http.StatusTooManyRequests, "too many failed attempts; try again later")
-		return
-	}
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	var req struct {
 		Token string `json:"token"`
@@ -253,7 +335,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(req.Token), []byte(s.Cfg.Token)) != 1 {
+	allowed, retry := s.guessAllowed(ip, now)
+	if !allowed || !s.tokenMatches(req.Token) {
+		if blocked, _ := s.limiter.isBlocked(ip, now); blocked {
+			w.Header().Set("Retry-After", fmt.Sprintf("%d", int(retry.Seconds())))
+			writeJSONError(w, http.StatusTooManyRequests, "too many failed attempts; try again later")
+			return
+		}
 		s.limiter.recordFail(ip, now)
 		writeJSONError(w, http.StatusUnauthorized, "invalid token")
 		return
