@@ -173,21 +173,24 @@ func (ce screenCacheEntry) validFor(s Session) bool {
 
 // Client provides structured operations over local and SSH-federated tmux servers.
 type Client struct {
-	Cfg         *config.Config
-	Runner      Runner
-	Meta        *meta.Store
-	Now         func() time.Time
-	screenMu    sync.Mutex
-	screenCache map[string]screenCacheEntry
+	Cfg              *config.Config
+	Runner           Runner
+	Meta             *meta.Store
+	Now              func() time.Time
+	screenMu         sync.Mutex
+	screenCache      map[string]screenCacheEntry
+	hostCacheMu      sync.Mutex
+	lastHostSessions map[string][]Session // preserved across transient SSH poll failures
 }
 
 func NewClient(cfg *config.Config, runner Runner) *Client {
 	return &Client{
-		Cfg:         cfg,
-		Runner:      runner,
-		Meta:        meta.Open(""),
-		Now:         time.Now,
-		screenCache: map[string]screenCacheEntry{},
+		Cfg:              cfg,
+		Runner:           runner,
+		Meta:             meta.Open(""),
+		Now:              time.Now,
+		screenCache:      map[string]screenCacheEntry{},
+		lastHostSessions: map[string][]Session{},
 	}
 }
 
@@ -333,19 +336,15 @@ func (c *Client) ListSessions(ctx context.Context, host string, includeScreen bo
 				idleSec = nowSec - activity
 			}
 			ref := SessionRef{Name: name, Host: host}
-			proj := tmuxProject
-			tags := tmuxTags
-			if c.Meta != nil {
-				proj, tags = c.Meta.Lookup(ref.String(), cwd, tmuxProject, tmuxTags)
-			}
+			// Live session annotations are owned by tmux user options (@ntmux_project, @ntmux_tags).
 			b = &sessBuilder{
 				sess: Session{
 					ID:             ref.String(),
 					Name:           name,
 					Host:           host,
 					LaunchCmd:      launchCmd,
-					Project:        proj,
-					Tags:           tags,
+					Project:        tmuxProject,
+					Tags:           tmuxTags,
 					Note:           note,
 					RemoteURL:      remoteURL,
 					Pinned:         pinned,
@@ -389,11 +388,6 @@ func (c *Client) ListSessions(ctx context.Context, host string, includeScreen bo
 			b.sess.ExitCode = exitCode
 			b.sess.Width = width
 			b.sess.Height = height
-			if c.Meta != nil {
-				proj, tags := c.Meta.Lookup(b.sess.ID, cwd, tmuxProject, tmuxTags)
-				b.sess.Project = proj
-				b.sess.Tags = tags
-			}
 			if winActive && paneActive {
 				b.hasPrimary = true
 			}
@@ -543,8 +537,23 @@ func (c *Client) ListAllHosts(ctx context.Context, includeScreen bool) ([]Sessio
 			defer mu.Unlock()
 			if err != nil {
 				hostErrs = append(hostErrs, HostError{Host: host, Error: err.Error()})
+				// Keep the last successful inventory for this host so a transient SSH blip
+				// never disconnects healthy live terminals in the browser.
+				c.hostCacheMu.Lock()
+				if prev := c.lastHostSessions[host]; len(prev) > 0 {
+					all = append(all, prev...)
+				}
+				c.hostCacheMu.Unlock()
 				return
 			}
+			c.hostCacheMu.Lock()
+			if c.lastHostSessions == nil {
+				c.lastHostSessions = map[string][]Session{}
+			}
+			cp := make([]Session, len(list))
+			copy(cp, list)
+			c.lastHostSessions[host] = cp
+			c.hostCacheMu.Unlock()
 			all = append(all, list...)
 		}(h)
 	}
@@ -904,41 +913,23 @@ func (c *Client) SetNote(ctx context.Context, ref SessionRef, note string) error
 	return c.SetOption(ctx, ref, "@ntmux_note", strings.TrimSpace(note))
 }
 
-// SetProject sets a persistent project label on the session and its directory.
+// SetProject sets or clears the @ntmux_project user option on a live session.
 func (c *Client) SetProject(ctx context.Context, ref SessionRef, project string) error {
 	ref = ref.Normalized()
-	project = strings.TrimSpace(project)
-	if err := c.SetOption(ctx, ref, "@ntmux_project", project); err != nil {
-		return err
-	}
-	if c.Meta != nil {
-		cwd := ""
-		if sess, err := c.GetSession(ctx, ref); err == nil {
-			cwd = sess.Cwd
-		}
-		return c.Meta.SetProject(ref.String(), cwd, project)
-	}
-	return nil
+	return c.SetOption(ctx, ref, "@ntmux_project", strings.TrimSpace(project))
 }
 
-// SetTags replaces the tags on a session (persisted in tmux and meta.json).
+// SetTags replaces the @ntmux_tags user option on a live session.
 func (c *Client) SetTags(ctx context.Context, ref SessionRef, tags []string) ([]string, error) {
 	ref = ref.Normalized()
 	clean := meta.NormalizeTags(tags)
 	if err := c.SetOption(ctx, ref, "@ntmux_tags", strings.Join(clean, ",")); err != nil {
 		return nil, err
 	}
-	if c.Meta != nil {
-		cwd := ""
-		if sess, err := c.GetSession(ctx, ref); err == nil {
-			cwd = sess.Cwd
-		}
-		return c.Meta.SetTags(ref.String(), cwd, clean)
-	}
 	return clean, nil
 }
 
-// AddTags appends tags to a session (persisted in tmux and meta.json).
+// AddTags appends tags to a live session's @ntmux_tags option.
 func (c *Client) AddTags(ctx context.Context, ref SessionRef, tags []string) ([]string, error) {
 	ref = ref.Normalized()
 	sess, err := c.GetSession(ctx, ref)
@@ -949,13 +940,10 @@ func (c *Client) AddTags(ctx context.Context, ref SessionRef, tags []string) ([]
 	if err := c.SetOption(ctx, ref, "@ntmux_tags", strings.Join(merged, ",")); err != nil {
 		return nil, err
 	}
-	if c.Meta != nil {
-		return c.Meta.AddTags(ref.String(), sess.Cwd, merged)
-	}
 	return merged, nil
 }
 
-// RemoveTags removes tags from a session (persisted in tmux and meta.json).
+// RemoveTags removes tags from a live session's @ntmux_tags option.
 func (c *Client) RemoveTags(ctx context.Context, ref SessionRef, tags []string) ([]string, error) {
 	ref = ref.Normalized()
 	sess, err := c.GetSession(ctx, ref)
@@ -974,9 +962,6 @@ func (c *Client) RemoveTags(ctx context.Context, ref SessionRef, tags []string) 
 	}
 	if err := c.SetOption(ctx, ref, "@ntmux_tags", strings.Join(kept, ",")); err != nil {
 		return nil, err
-	}
-	if c.Meta != nil {
-		return c.Meta.RemoveTags(ref.String(), sess.Cwd, tags)
 	}
 	return kept, nil
 }

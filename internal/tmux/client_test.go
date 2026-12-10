@@ -379,3 +379,63 @@ func TestIntegrationTmuxLifecycle(t *testing.T) {
 		t.Fatalf("expected 0 sessions after kill, got %d (err=%v)", len(after), err)
 	}
 }
+
+type flakyHostRunner struct {
+	failRemote atomic.Bool
+	empty      atomic.Bool
+}
+
+func (r *flakyHostRunner) Run(_ context.Context, host string, _ io.Reader, args ...string) (string, string, error) {
+	if host == "gpu01" && r.failRemote.Load() {
+		return "", "ssh: connect to host gpu01 timed out", fmt.Errorf("exit status 255")
+	}
+	if len(args) > 0 && args[0] == "list-panes" {
+		if r.empty.Load() {
+			return "", "", nil
+		}
+		name := "local-s"
+		if host == "gpu01" {
+			name = "train"
+		}
+		fields := []string{
+			name, "1", "bash", "1", "%0", "1", "1", "", "/tmp", "bash", "0", "0",
+			"1000", "1000", "0", "", "", "", "", "", "0", "", "", "", "120", "40", "1000",
+		}
+		return strings.Join(fields, fieldSep) + "\n", "", nil
+	}
+	return "", "", nil
+}
+func (r *flakyHostRunner) AttachCommand(_, _ string, _ bool) (*exec.Cmd, bool) { return nil, false }
+func (r *flakyHostRunner) ShellCommand(_ string, _ ...string) string           { return "" }
+
+func TestListAllHostsPreservesLastKnownOnTransientFailure(t *testing.T) {
+	cfg := config.Default()
+	cfg.Hosts["gpu01"] = config.HostConfig{SSHTarget: "gpu01"}
+	fr := &flakyHostRunner{}
+	client := NewClient(cfg, fr)
+	client.Meta = meta.Open(t.TempDir() + "/meta.json")
+
+	// 1. Healthy poll sees both local and gpu01.
+	list, errs := client.ListAllHosts(context.Background(), false)
+	if len(errs) != 0 || len(list) != 2 {
+		t.Fatalf("healthy poll: list=%d errs=%v", len(list), errs)
+	}
+
+	// 2. Transient SSH outage reports host error but retains last-known gpu01 sessions.
+	fr.failRemote.Store(true)
+	list, errs = client.ListAllHosts(context.Background(), false)
+	if len(errs) != 1 || errs[0].Host != "gpu01" {
+		t.Fatalf("expected gpu01 host error, got %v", errs)
+	}
+	if len(list) != 2 {
+		t.Fatalf("expected last-known gpu01 session to be preserved during outage, got %d sessions", len(list))
+	}
+
+	// 3. Once host recovers and returns empty, stale sessions are removed.
+	fr.failRemote.Store(false)
+	fr.empty.Store(true)
+	list, errs = client.ListAllHosts(context.Background(), false)
+	if len(errs) != 0 || len(list) != 0 {
+		t.Fatalf("expected empty list after clean recovery, got list=%d errs=%v", len(list), errs)
+	}
+}

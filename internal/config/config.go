@@ -87,12 +87,11 @@ func DefaultConfigPath() string {
 }
 
 // Default returns a ready-to-use configuration with sensible built-in presets.
+// TmuxConf is intentionally empty by default so native tmux loads the user's own ~/.tmux.conf.
 func Default() *Config {
-	dir := DefaultConfigDir()
 	return &Config{
-		Socket:   "default",
-		Listen:   "127.0.0.1:7682",
-		TmuxConf: filepath.Join(dir, "tmux.conf"),
+		Socket: "default",
+		Listen: "127.0.0.1:7682",
 		UI: UIConfig{
 			Theme:    "gruvbox-dark",
 			FontSize: 13,

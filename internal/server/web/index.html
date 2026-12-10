@@ -103,8 +103,11 @@
     .group-header {
       font-family: var(--mono); font-size: 10.5px; font-weight: 700; text-transform: uppercase;
       letter-spacing: .6px; color: var(--muted); padding: 6px 6px 2px;
-      display: flex; align-items: center; gap: 6px;
+      display: flex; align-items: center; gap: 6px; border-radius: 5px;
     }
+    .group-header.drop-over { background: var(--bg-active); color: var(--accent); outline: 1px dashed var(--accent); }
+    .s-name-link { color: inherit; text-decoration: none; display: block; overflow: hidden; text-overflow: ellipsis; }
+    .s-name-link:hover { text-decoration: underline; }
     .session-item {
       padding: 7px 9px; border-radius: 6px; border: 1px solid transparent;
       cursor: pointer; display: flex; flex-direction: column; gap: 3px;
@@ -494,7 +497,6 @@
         <select id="groupSelect" data-ui-pref="sidebarControls" title="Group sidebar by" style="width:auto;padding:3px 5px;">
           <option value="flat">Flat</option>
           <option value="project">Project</option>
-          <option value="tag">Tag</option>
         </select>
         <select id="sortSelect" data-ui-pref="sidebarControls" title="Sort order (pinned always stay on top)" style="width:auto;padding:3px 5px;">
           <option value="name">A–Z</option>
@@ -542,7 +544,7 @@
           <button data-keys="C-c" class="quick-key" data-ui-pref="quickKeys" title="Send Ctrl-C">Ctrl-C</button>
           <button data-keys="Escape" class="quick-key" data-ui-pref="quickKeys" title="Send Escape">Esc</button>
           <button data-keys="y,Enter" class="quick-key" data-ui-pref="quickKeys" title="Send y + Enter">y↵</button>
-          <button id="btnRestart" data-ui-pref="utilButtons" title="Restart pane">Restart</button>
+          <button id="btnRestart" data-ui-pref="utilButtons" title="Respawn active pane">Respawn</button>
           <button id="btnKill" data-ui-pref="utilButtons" class="danger" title="Kill session">Kill</button>
           <button id="btnReader" title="Workspace PDF / Markdown / Image Preview (Alt+Shift+M)">Preview</button>
           <div class="popover-wrap">
@@ -561,8 +563,8 @@
               <div class="menu-sep"></div>
               <button type="button" class="menu-item" data-menu-click="btnCopyAttach"><span>Copy CLI Attach</span></button>
               <button type="button" class="menu-item" data-menu-click="btnLog"><span>Download Log</span></button>
-              <button type="button" class="menu-item" data-menu-click="btnRestart"><span>Restart Pane</span></button>
-              <button type="button" class="menu-item danger" data-menu-click="btnKill"><span>Kill Session</span></button>
+              <button type="button" class="menu-item" data-menu-click="btnRestart"><span>Respawn Pane…</span></button>
+              <button type="button" class="menu-item danger" data-menu-click="btnKill"><span>Kill Session…</span></button>
             </div>
           </div>
         </div>
@@ -760,7 +762,7 @@
     activePaneIdx: 0,
     panes: [makePane(0), makePane(1)],
     sortBy: localStorage.getItem('cac_sort') || 'name',
-    groupBy: localStorage.getItem('cac_group') || 'flat', // 'flat' | 'project' | 'tag'
+    groupBy: (localStorage.getItem('cac_group') === 'tag' ? 'project' : (localStorage.getItem('cac_group') || 'flat')), // 'flat' | 'project'
     activeTagFilter: '',
     notifyEnabled: localStorage.getItem('cac_notify') === '1',
     uiDefaults: {},
@@ -1070,14 +1072,15 @@
     const subLine = s.note
       ? `<div class="s-tail note">${escHTML(s.note)}</div>`
       : `<div class="s-tail">${tail ? escHTML(tail) : '&nbsp;'}</div>`;
+    const dragAttr = state.groupBy === 'project' ? ' draggable="true"' : '';
     return `
-      <div class="session-item ${selCls} ${waitCls}" data-id="${escHTML(s.id)}">
+      <div class="session-item ${selCls} ${waitCls}" data-id="${escHTML(s.id)}"${dragAttr}>
         <div class="s-row">
           <span class="dot ${escHTML(s.status)}" title="${escHTML(s.status)}"></span>
-          <span class="s-name">${escHTML(s.name)}</span>
+          <a class="s-name s-name-link" href="/s/${encodeURIComponent(s.id)}" data-session-link="${escHTML(s.id)}">${escHTML(s.name)}</a>
           ${unreadHTML}${remoteIcon}${hostTag}
           <span class="s-tag">${escHTML(s.agent || s.command)}</span>
-          <button class="pin-btn ${pinCls}" data-pin="${escHTML(s.id)}" data-pinned="${s.pinned ? '1' : '0'}" title="${s.pinned ? 'Unpin' : 'Pin to top'}">${pinIcon}</button>
+          <button class="pin-btn ${pinCls}" data-pin="${escHTML(s.id)}" data-pinned="${s.pinned ? '1' : '0'}" title="${s.pinned ? 'Unfavorite session' : 'Favorite session (pin to top)'}">${pinIcon}</button>
         </div>
         <div class="s-meta">
           <span>${escHTML(shortPath(s.cwd))}</span>
@@ -1120,23 +1123,7 @@
       const keys = [...groups.keys()].sort();
       nextHTML = keys.map((k) => {
         const rows = groups.get(k);
-        return `<div class="group-header"><span>${escHTML(k)}</span><span style="opacity:.6;">(${rows.length})</span></div>`
-          + rows.map((s) => renderSessionRowHTML(s, primaryId, secondaryId)).join('');
-      }).join('');
-    } else if (state.groupBy === 'tag') {
-      const groups = new Map();
-      for (const s of list) {
-        const tags = (s.tags && s.tags.length) ? s.tags : ['untagged'];
-        for (const t of tags) {
-          if (!groups.has(t)) groups.set(t, []);
-          groups.get(t).push(s);
-        }
-      }
-      const keys = [...groups.keys()].sort((a, b) => (a === 'untagged' ? 1 : b === 'untagged' ? -1 : a.localeCompare(b)));
-      nextHTML = keys.map((k) => {
-        const rows = groups.get(k);
-        const title = k === 'untagged' ? 'untagged' : '#' + k;
-        return `<div class="group-header"><span>${escHTML(title)}</span><span style="opacity:.6;">(${rows.length})</span></div>`
+        return `<div class="group-header" data-drop-project="${escHTML(k)}" title="Drop a session here to move it to project ${escHTML(k)}"><span>${escHTML(k)}</span><span style="opacity:.6;">(${rows.length})</span></div>`
           + rows.map((s) => renderSessionRowHTML(s, primaryId, secondaryId)).join('');
       }).join('');
     } else {
@@ -1180,10 +1167,41 @@
         });
       });
       container.querySelectorAll('.session-item').forEach((el) => {
-        el.addEventListener('click', () => {
+        el.addEventListener('click', (e) => {
+          if (e.target.closest('a') && (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0)) return;
+          if (e.target.closest('a')) e.preventDefault();
           if (state.view === 'grid' || state.view === 'dash') setView('focus');
           selectSessionInPane(state.activePaneIdx, el.dataset.id);
           if (window.innerWidth <= 820) setSidebarCollapsed(true);
+        });
+        if (el.draggable) {
+          el.addEventListener('dragstart', (e) => {
+            e.dataTransfer.setData('text/x-ntmux-session', el.dataset.id);
+            e.dataTransfer.effectAllowed = 'move';
+          });
+        }
+      });
+      container.querySelectorAll('[data-drop-project]').forEach((hdr) => {
+        hdr.addEventListener('dragover', (e) => {
+          if (e.dataTransfer && e.dataTransfer.types.includes('text/x-ntmux-session')) {
+            e.preventDefault();
+            hdr.classList.add('drop-over');
+          }
+        });
+        hdr.addEventListener('dragleave', () => hdr.classList.remove('drop-over'));
+        hdr.addEventListener('drop', async (e) => {
+          hdr.classList.remove('drop-over');
+          const sid = e.dataTransfer && e.dataTransfer.getData('text/x-ntmux-session');
+          const targetProj = hdr.dataset.dropProject;
+          if (!sid || !targetProj) return;
+          e.preventDefault();
+          try {
+            await api(`/api/sessions/${encodeURIComponent(sid)}/project`, {
+              method: 'POST', body: JSON.stringify({ project: targetProj }),
+            });
+            await refreshSessions();
+            showToast(`Moved ${sid} → ${targetProj}`);
+          } catch (err) { showToast(err.message); }
         });
       });
     }
@@ -1480,6 +1498,11 @@
       const files = e.dataTransfer && e.dataTransfer.files;
       if (!files || files.length === 0) return;
       e.preventDefault();
+      const targetSess = state.sessions.find((x) => x.id === pane.sessionId);
+      if (targetSess && targetSess.host && targetSess.host !== 'local') {
+        showToast('Image upload is local-only (remote host cannot read hub /tmp paths)');
+        return;
+      }
       for (const file of files) {
         if (!file.type || !file.type.startsWith('image/')) continue;
         try {
@@ -1979,6 +2002,13 @@
       </div>
     `).join('') || `<span style="color:var(--muted);">None</span>`;
 
+    const hostErrBanner = (state.hostErrors && state.hostErrors.length)
+      ? `<div class="dash-box" style="grid-column:1 / -1;border-color:var(--exited);">
+          <h3 style="color:var(--exited);">Unreachable Hosts</h3>
+          ${state.hostErrors.map((e) => `<div class="bar-row"><strong style="font-family:var(--mono);">${escHTML(e.host)}</strong><span style="color:var(--muted);">${escHTML(e.error)}</span></div>`).join('')}
+        </div>`
+      : '';
+
     dv.innerHTML = `
       <div class="dash-kpis">
         <div class="kpi"><div class="kpi-num">${total}</div><div class="kpi-label">Sessions</div></div>
@@ -1989,6 +2019,7 @@
       </div>
 
       <div class="dash-grid">
+        ${hostErrBanner}
         <div class="dash-box" style="grid-column:1 / -1;">
           <h3>Sessions <span style="font-weight:400;text-transform:none;opacity:.7;">(click to open · Ctrl+click for new tab)</span></h3>
           ${sessionRows}
@@ -3094,20 +3125,26 @@
   $('btnRestart').addEventListener('click', async () => {
     const id = selectedId();
     if (!id) return;
+    if (!confirm(`Respawn active pane in ${id}? This terminates the running process.`)) return;
     try {
       await api(`/api/sessions/${encodeURIComponent(id)}/restart`, { method: 'POST' });
-      showToast(`Restarted ${id}`);
+      showToast(`Respawned pane in ${id}`);
     } catch (err) { showToast(err.message); }
   });
 
   $('btnKill').addEventListener('click', async () => {
-    const id = selectedId();
+    const targetPane = activePane();
+    const id = targetPane.sessionId;
     if (!id) return;
-    if (!confirm(`Kill session ${id}?`)) return;
+    const s = state.sessions.find((x) => x.id === id);
+    const hostNote = (s && s.host && s.host !== 'local') ? ` on host ${s.host}` : '';
+    if (!confirm(`Kill tmux session "${id}"${hostNote}?`)) return;
     try {
       await api(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
-      disconnectPane(activePane());
-      activePane().sessionId = null;
+      if (targetPane.sessionId === id) {
+        disconnectPane(targetPane);
+        targetPane.sessionId = null;
+      }
       await refreshSessions();
       showToast(`Killed ${id}`);
     } catch (err) { showToast(err.message); }
