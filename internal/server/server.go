@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/queelius/ntmux/internal/config"
+	"github.com/queelius/ntmux/internal/fsutil"
 	"github.com/queelius/ntmux/internal/meta"
 	"github.com/queelius/ntmux/internal/themes"
 	"github.com/queelius/ntmux/internal/tmux"
@@ -37,6 +39,7 @@ type Server struct {
 	refreshMu    sync.Mutex
 	snapMu       sync.RWMutex
 	snapAt       time.Time
+	snapGen      uint64 // incremented on invalidateSnapshot so an in-flight poll never marks stale data fresh
 	snapPayload  string
 	snapSig      string         // payload signature excluding ticking idle_seconds so idle SSE pushes 0 bytes
 	snapSessions []tmux.Session // parsed form of snapPayload, for cheap per-session lookups
@@ -70,6 +73,7 @@ func (s *Server) snapshotJSON(ctx context.Context) (payload string, sig string) 
 		s.snapMu.RUnlock()
 		return p, sg
 	}
+	gen := s.snapGen
 	s.snapMu.RUnlock()
 
 	sessions, hostErrs := s.Client.ListAllHosts(ctx, true)
@@ -99,7 +103,10 @@ func (s *Server) snapshotJSON(ctx context.Context) (payload string, sig string) 
 	s.snapPayload = p
 	s.snapSig = sg
 	s.snapSessions = nonNilS
-	s.snapAt = time.Now()
+	// Only mark fresh if no mutation invalidated the snapshot while this poll was in flight.
+	if s.snapGen == gen {
+		s.snapAt = time.Now()
+	}
 	s.snapMu.Unlock()
 	return p, sg
 }
@@ -122,7 +129,10 @@ func (s *Server) snapshotSession(ctx context.Context, ref tmux.SessionRef) (tmux
 
 func New(cfg *config.Config, client *tmux.Client) *Server {
 	key := make([]byte, 32)
-	_, _ = rand.Read(key)
+	if _, err := rand.Read(key); err != nil {
+		// An all-zero cookie key would make session cookies forgeable.
+		panic("ntmux: crypto/rand failed: " + err.Error())
+	}
 	assets, err := loadAssets(webFS)
 	if err != nil {
 		// webFS is embedded at build time, so this only fails on a broken build.
@@ -207,21 +217,12 @@ func (s *Server) routes() {
 
 func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.Cfg.Token != "" {
-			ip := s.clientIP(r)
-			now := time.Now()
-			if blocked, retry := s.limiter.isBlocked(ip, now); blocked {
-				w.Header().Set("Retry-After", fmt.Sprintf("%d", int(retry.Seconds())))
-				writeJSONError(w, http.StatusTooManyRequests, "too many failed auth attempts; try again later")
-				return
-			}
-			if !s.isAuthenticated(r) {
-				if r.Header.Get("Authorization") != "" {
-					s.limiter.recordFail(ip, now)
-				}
-				writeJSONError(w, http.StatusUnauthorized, "unauthorized: login or provide Authorization: Bearer <token>")
-				return
-			}
+		if s.Cfg.Token != "" && !s.authenticate(w, r) {
+			return
+		}
+		if !s.checkMutationOrigin(r) {
+			writeJSONError(w, http.StatusForbidden, "cross-origin request blocked")
+			return
 		}
 		// Cap non-upload request bodies to 1MB to prevent memory exhaustion.
 		if r.Body != nil && r.URL.Path != "/api/upload" {
@@ -794,6 +795,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) invalidateSnapshot() {
 	s.snapMu.Lock()
+	s.snapGen++
 	s.snapAt = time.Time{}
 	s.snapMu.Unlock()
 	// Push the change to live SSE clients now instead of on their next tick.
@@ -919,12 +921,44 @@ func (s *Server) handleKillPane(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// uploadTypes maps the content types an upload may have, as detected from the bytes themselves,
+// to the file extension it is saved with. SVG is left out on purpose: it is markup, not pixels.
+var uploadTypes = map[string]string{
+	"image/png":  ".png",
+	"image/jpeg": ".jpg",
+	"image/gif":  ".gif",
+	"image/webp": ".webp",
+}
+
+// uploadMaxAge is how long a pasted or dropped image is kept before the next upload removes it.
+const uploadMaxAge = 24 * time.Hour
+
+func uploadDir() string {
+	return filepath.Join(os.TempDir(), fmt.Sprintf("ntmux-uploads-%d", os.Getuid()))
+}
+
+// pruneUploads deletes uploads older than uploadMaxAge so pasted screenshots do not pile up.
+func pruneUploads(dir string, now time.Time) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), "img-") {
+			continue
+		}
+		if fi, err := e.Info(); err == nil && now.Sub(fi.ModTime()) > uploadMaxAge {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
-	// Accept raw image body or multipart upload (up to 20MB), save into /tmp/cac-uploads/
+	// Accept a raw image body or a multipart upload (up to 20MB) and save it in a private
+	// per-user folder under the temp directory.
 	r.Body = http.MaxBytesReader(w, r.Body, 20<<20)
 	var (
 		data []byte
-		ext  = ".png"
 		err  error
 	)
 	ct := r.Header.Get("Content-Type")
@@ -933,54 +967,70 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "invalid multipart upload: "+err.Error())
 			return
 		}
-		f, hdr, err := r.FormFile("file")
+		if r.MultipartForm != nil {
+			defer func() { _ = r.MultipartForm.RemoveAll() }()
+		}
+		f, _, err := r.FormFile("file")
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, "missing 'file' form field")
 			return
 		}
 		defer f.Close()
-		if e := strings.ToLower(filepath.Ext(hdr.Filename)); isAllowedImageExt(e) {
-			ext = e
-		}
 		data, err = io.ReadAll(f)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, "read upload: "+err.Error())
 			return
 		}
 	} else {
-		switch {
-		case strings.Contains(ct, "jpeg"), strings.Contains(ct, "jpg"):
-			ext = ".jpg"
-		case strings.Contains(ct, "webp"):
-			ext = ".webp"
-		case strings.Contains(ct, "gif"):
-			ext = ".gif"
-		case strings.Contains(ct, "svg"):
-			ext = ".svg"
-		}
 		data, err = io.ReadAll(r.Body)
-		if err != nil || len(data) == 0 {
-			writeJSONError(w, http.StatusBadRequest, "empty upload body")
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "read upload: "+err.Error())
 			return
 		}
 	}
+	if len(data) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "empty upload body")
+		return
+	}
+	// Trust the bytes, not the file name or the Content-Type header the client chose.
+	ext, ok := uploadTypes[http.DetectContentType(data)]
+	if !ok {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "upload must be a PNG, JPEG, GIF or WebP image")
+		return
+	}
 
-	dir := filepath.Join(os.TempDir(), fmt.Sprintf("ntmux-uploads-%d", os.Getuid()))
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	dir := uploadDir()
+	if err := fsutil.PrivateDir(dir); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "upload folder is not safe to use: "+err.Error())
+		return
+	}
+	now := time.Now()
+	pruneUploads(dir, now)
+
+	rb := make([]byte, 8)
+	if _, err := rand.Read(rb); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	rb := make([]byte, 4)
-	_, _ = rand.Read(rb)
-	filename := fmt.Sprintf("img-%s-%s%s", time.Now().Format("20060102-150405"), hex.EncodeToString(rb), ext)
+	filename := fmt.Sprintf("img-%s-%s%s", now.Format("20060102-150405"), hex.EncodeToString(rb), ext)
 	fullPath := filepath.Join(dir, filename)
-	if err := os.WriteFile(fullPath, data, 0o600); err != nil {
+	f, err := os.OpenFile(fullPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_, werr := f.Write(data)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		_ = os.Remove(fullPath)
+		writeJSONError(w, http.StatusInternalServerError, werr.Error())
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"path": fullPath,
-		"url":  "/api/file?path=" + fullPath,
+		"url":  "/api/file?path=" + url.QueryEscape(fullPath),
 		"size": len(data),
 	})
 }
@@ -1075,8 +1125,8 @@ func (s *Server) handleServeImageFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	clean := filepath.Clean(p)
-	ext := strings.ToLower(filepath.Ext(clean))
-	if !s.isAllowedPreviewExt(ext) {
+	reqExt := strings.ToLower(filepath.Ext(clean))
+	if !s.isAllowedPreviewExt(reqExt) {
 		writeJSONError(w, http.StatusForbidden, "unsupported preview file extension")
 		return
 	}
@@ -1090,14 +1140,21 @@ func (s *Server) handleServeImageFile(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "file path outside allowed directories ($HOME, /tmp)")
 		return
 	}
+	// Validate the resolved target's extension too so a symlink (e.g. a.md -> evil.html or a.png -> evil.svg)
+	// cannot bypass extension checks or skip the SVG sandbox CSP.
+	ext := strings.ToLower(filepath.Ext(resolved))
+	if !s.isAllowedPreviewExt(ext) {
+		writeJSONError(w, http.StatusForbidden, "unsupported preview file extension")
+		return
+	}
 	fi, err := os.Stat(resolved)
 	if err != nil || fi.IsDir() {
 		writeJSONError(w, http.StatusNotFound, "file not found")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	// Prevent inline SVG scripts from executing in the ntmux origin.
-	if ext == ".svg" {
+	// Prevent inline SVG or HTML scripts from executing in the ntmux origin.
+	if ext == ".svg" || ext == ".html" || ext == ".htm" {
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
 	}
 	if ext == ".pdf" {
