@@ -70,6 +70,10 @@ type Config struct {
 	Hosts          map[string]HostConfig     `toml:"hosts" json:"hosts"`
 	StrictHosts    bool                      `toml:"strict_hosts" json:"-"`
 	Compilers      map[string]CompilerConfig `toml:"compilers" json:"compilers"`
+
+	// AllowOtherLocalUsers turns off the same-account check that protects a token-less
+	// loopback server from other accounts on the same machine.
+	AllowOtherLocalUsers bool `toml:"allow_other_local_users" json:"-"`
 }
 
 // DefaultConfigDir returns ~/.config/ntmux (respecting XDG_CONFIG_HOME).
@@ -196,6 +200,9 @@ func Load(path string) (*Config, error) {
 		if fileCfg.TrustProxy {
 			cfg.TrustProxy = true
 		}
+		if fileCfg.AllowOtherLocalUsers {
+			cfg.AllowOtherLocalUsers = true
+		}
 		if len(fileCfg.AllowedOrigins) > 0 {
 			cfg.AllowedOrigins = fileCfg.AllowedOrigins
 		}
@@ -320,6 +327,11 @@ listen = "127.0.0.1:7682"
 # server by IP address or "localhost" (this blocks DNS rebinding). List any
 # other host name you use to reach it, for example a LAN name:
 # allowed_hosts = ["devbox.lan"]
+# Without a token, ntmux on Linux only answers loopback connections made by your
+# own account (and root), so other people on a shared machine cannot drive your
+# shells. A reverse proxy or tunnel that runs as a different account is refused
+# too: give it a token instead, or turn the check off here:
+# allow_other_local_users = true
 
 # By default any "name@host" is tried as an ssh destination (zero-config SSH).
 # Set this to only allow the hosts listed under [hosts]:
