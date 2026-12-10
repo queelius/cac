@@ -590,8 +590,8 @@
             </div>
 
             <div id="emptyState" class="empty-state">
-              <div style="font-size:15px;color:var(--text);font-weight:600;">ntmux is Not tmux (actually, it is tmux)</div>
-              <div>Start a shell in 1 click, or run <code>tmux new -s mytask</code> from any terminal:</div>
+              <div id="emptyTitle" style="font-size:15px;color:var(--text);font-weight:600;">ntmux is Not tmux (actually, it is tmux)</div>
+              <div id="emptyDesc">Start a shell in 1 click, or run <code>tmux new -s mytask</code> from any terminal:</div>
               <div><button id="btnEmptyShell" class="primary" style="padding:7px 14px;font-size:13px;">+ Open New Shell</button></div>
             </div>
           </div>
@@ -772,6 +772,7 @@
     previewPath: '',
     previewMtime: 0,
     previewCwd: '',
+    previewReqSeq: 0,
     autoCompile: localStorage.getItem('ntmux_auto_compile') === '1',
     compileViewMode: 'output',
     compiling: false,
@@ -790,6 +791,7 @@
     initialized: false,
     routeInitialized: false,
     applyingRoute: false,
+    missingSessionId: '',
     paletteItems: [],
     paletteIdx: 0,
     promptHistory: JSON.parse(localStorage.getItem('cac_prompt_history') || '[]'),
@@ -1208,6 +1210,13 @@
     if (!s) {
       $('termBar').style.display = 'none';
       $('composerDock').style.display = 'none';
+      if (state.missingSessionId) {
+        $('emptyTitle').textContent = `Session "${state.missingSessionId}" is unavailable`;
+        $('emptyDesc').textContent = 'It is not running or its host is unreachable. Pick another session from the sidebar, or wait for it to reconnect.';
+      } else {
+        $('emptyTitle').textContent = 'ntmux is Not tmux (actually, it is tmux)';
+        $('emptyDesc').innerHTML = 'Start a shell in 1 click, or run <code>tmux new -s mytask</code> from any terminal:';
+      }
       $('emptyState').style.display = 'flex';
       return;
     }
@@ -1562,6 +1571,7 @@
 
   function selectSessionInPane(paneIdx, id) {
     if (!id) return;
+    if (paneIdx === 0) state.missingSessionId = '';
     const pane = state.panes[paneIdx];
     const changed = pane.sessionId !== id;
     pane.sessionId = id;
@@ -1626,24 +1636,30 @@
 
   // Workspace File Preview Drawer: native vector .pdf (auto-reloads on pdflatex rebuild!),
   // clean .md with KaTeX math, zoomable images, .tex source, and optional terminal capture fallback.
-  async function loadPreviewFileList(forceSelect = false) {
-    const s = state.sessions.find((x) => x.id === selectedId());
+  async function loadPreviewFileList(forceSelect = false, reqSeq = ++state.previewReqSeq) {
+    const expectedId = selectedId();
+    const s = state.sessions.find((x) => x.id === expectedId);
     const sel = $('previewFileSelect');
     if (!s || !s.cwd || s.host !== 'local') {
       state.previewFiles = [];
       sel.innerHTML = `<option value="__screen__">Terminal capture (fallback)</option>`;
       state.previewPath = '__screen__';
-      return;
+      return true;
     }
     const cwdChanged = state.previewCwd !== s.cwd;
-    state.previewCwd = s.cwd;
+    let nextFiles = [];
+    let nextCompilers = null;
     try {
       const res = await api(`/api/files?dir=${encodeURIComponent(s.cwd)}`);
-      state.previewFiles = res.files || [];
-      if (res.compilers) state.previewCompilers = res.compilers;
+      nextFiles = res.files || [];
+      if (res.compilers) nextCompilers = res.compilers;
     } catch {
-      state.previewFiles = [];
+      nextFiles = [];
     }
+    if (reqSeq !== state.previewReqSeq || selectedId() !== expectedId) return false;
+    state.previewCwd = s.cwd;
+    state.previewFiles = nextFiles;
+    if (nextCompilers) state.previewCompilers = nextCompilers;
 
     const badge = (ext) => {
       if (ext === '.pdf') return '[PDF] ';
@@ -1669,6 +1685,7 @@
     }
     sel.value = state.previewPath;
     if (state.readerOpen) syncURL(true);
+    return true;
   }
 
   async function compilePreviewFile(srcPath, mtime) {
@@ -1711,25 +1728,30 @@
   }
 
   async function refreshReader(force = false) {
+    const reqSeq = ++state.previewReqSeq;
+    const expectedId = selectedId();
+    const isStale = () => reqSeq !== state.previewReqSeq || selectedId() !== expectedId;
     const body = $('readerBody');
     const pop = $('btnPreviewPopout');
-    await loadPreviewFileList(false);
+    const ok = await loadPreviewFileList(false, reqSeq);
+    if (!ok || isStale()) return;
 
     const target = state.previewPath || '__screen__';
     if (target === '__screen__') {
       body.classList.remove('pdf-mode');
       pop.style.display = 'none';
-      const id = selectedId();
-      if (!id) { body.innerHTML = '<p style="color:var(--muted);">Select a session.</p>'; return; }
+      if (!expectedId) { body.innerHTML = '<p style="color:var(--muted);">Select a session.</p>'; return; }
       try {
-        const res = await api(`/api/sessions/${encodeURIComponent(id)}/screen?lines=400&clean=1`);
+        const res = await api(`/api/sessions/${encodeURIComponent(expectedId)}/screen?lines=400&clean=1`);
+        if (isStale()) return;
         const raw = res.text || '';
         const html = await renderReaderMarkup(raw);
+        if (isStale()) return;
         const atBottom = (body.scrollHeight - body.scrollTop - body.clientHeight) < 60;
         body.innerHTML = html;
         if (atBottom) body.scrollTop = body.scrollHeight;
       } catch (err) {
-        body.innerHTML = `<p style="color:var(--exited);">${escHTML(err.message)}</p>`;
+        if (!isStale()) body.innerHTML = `<p style="color:var(--exited);">${escHTML(err.message)}</p>`;
       }
       return;
     }
@@ -1763,9 +1785,12 @@
       const res = await fetch(fileURL, { credentials: 'same-origin' });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const txt = await res.text();
+      if (isStale()) return;
       const compilerCfg = state.previewCompilers[ext];
       if (ext === '.md' || ext === '.markdown') {
-        body.innerHTML = await renderReaderMarkup(txt);
+        const rendered = await renderReaderMarkup(txt);
+        if (isStale()) return;
+        body.innerHTML = rendered;
       } else if (compilerCfg) {
         const outExt = compilerCfg.output_ext || '';
         const outPath = outExt ? (target.slice(0, -ext.length) + outExt) : '';
@@ -1810,10 +1835,13 @@
           } else {
             const oRes = await fetch(outURL, { credentials: 'same-origin' });
             const oTxt = oRes.ok ? await oRes.text() : '';
+            if (isStale()) return;
             const rendered = (outExt === '.md' || outExt === '.markdown') ? await renderReaderMarkup(oTxt) : `<pre>${escHTML(oTxt)}</pre>`;
+            if (isStale()) return;
             content = `<div style="flex:1;min-height:0;overflow:auto;padding:12px;">${rendered}</div>`;
           }
         }
+        if (isStale()) return;
         body.innerHTML = `<div style="display:flex;flex-direction:column;height:100%;min-height:0;">${toolbar}${errHTML}${content}</div>`;
 
         $('btnCompileFile').addEventListener('click', () => { state.compileError = ''; compilePreviewFile(target, mtime); });
@@ -2002,6 +2030,8 @@
       if (state.panes[1].sessionId) qs.set('b', state.panes[1].sessionId);
     } else if (state.panes[0].sessionId) {
       path = '/s/' + encodeURIComponent(state.panes[0].sessionId);
+    } else if (state.missingSessionId) {
+      path = '/s/' + encodeURIComponent(state.missingSessionId);
     }
     if (state.readerOpen && (state.view === 'focus' || state.view === 'split')) {
       const f = state.previewFiles.find((x) => x.path === state.previewPath);
@@ -2025,16 +2055,31 @@
       const has = (id) => id && state.sessions.some((s) => s.id === id);
       const firstId = state.sessions.length ? sortList(state.sessions)[0].id : '';
       if (route.view === 'dash' || route.view === 'grid') {
+        state.missingSessionId = '';
         setView(route.view);
       } else if (route.view === 'split') {
+        state.missingSessionId = '';
         const a = has(route.a) ? route.a : (state.panes[0].sessionId || firstId);
         if (a) selectSessionInPane(0, a);
         setView('split');
         if (has(route.b)) selectSessionInPane(1, route.b);
       } else {
         setView('focus');
-        const target = has(route.id) ? route.id : firstId;
-        if (target) selectSessionInPane(0, target);
+        if (route.id) {
+          if (has(route.id)) {
+            state.missingSessionId = '';
+            selectSessionInPane(0, route.id);
+          } else {
+            state.missingSessionId = route.id;
+            state.panes[0].sessionId = null;
+            disconnectPane(state.panes[0]);
+            renderSidebar();
+            updateActiveBar();
+          }
+        } else {
+          state.missingSessionId = '';
+          if (firstId) selectSessionInPane(0, firstId);
+        }
       }
       if (route.preview && (route.view === 'focus' || route.view === 'split')) {
         if (route.preview !== '1') {
@@ -2284,6 +2329,17 @@
       syncURL(true);
       return;
     }
+    if (state.missingSessionId) {
+      if (state.sessions.some((s) => s.id === state.missingSessionId)) {
+        const recovered = state.missingSessionId;
+        state.missingSessionId = '';
+        selectSessionInPane(0, recovered);
+      } else {
+        renderSidebar();
+        updateActiveBar();
+      }
+      return;
+    }
     if (!state.panes[0].sessionId && state.sessions.length > 0 && state.view !== 'grid' && state.view !== 'dash') {
       selectSessionInPane(0, sortList(state.sessions)[0].id);
     } else {
@@ -2397,9 +2453,13 @@
     { key: 'sidebarControls', cfg: 'sidebar_controls', label: 'Sidebar group & sort',     desc: 'Flat/Project/Tag and sort dropdowns',         defaultVal: false },
   ];
 
+  function readUIPrefOverrides() {
+    try { return JSON.parse(localStorage.getItem('ntmux_ui_prefs') || '{}') || {}; }
+    catch { return {}; }
+  }
+
   function loadUIPrefs() {
-    let saved = {};
-    try { saved = JSON.parse(localStorage.getItem('ntmux_ui_prefs') || '{}') || {}; } catch {}
+    const saved = readUIPrefOverrides();
     const d = state.uiDefaults || {};
     const out = {};
     for (const p of UI_PREF_SCHEMA) {
@@ -2434,8 +2494,10 @@
   }
 
   function setUIPref(key, val) {
-    state.uiPrefs[key] = !!val;
-    localStorage.setItem('ntmux_ui_prefs', JSON.stringify(state.uiPrefs));
+    const overrides = readUIPrefOverrides();
+    overrides[key] = !!val;
+    localStorage.setItem('ntmux_ui_prefs', JSON.stringify(overrides));
+    state.uiPrefs = loadUIPrefs();
     applyUIPrefs();
     renderUIPrefs();
     if (key === 'composer' && val) {
@@ -2935,22 +2997,29 @@
   $('promptForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const id = selectedId();
+    const draftText = promptInput.value;
     const imgPrefix = state.pendingImages.map((i) => i.path).join(' ');
-    const txt = [imgPrefix, promptInput.value].filter(Boolean).join('\n').trim();
+    const txt = [imgPrefix, draftText].filter(Boolean).join('\n').trim();
     if (!id || !txt) return;
-    state.promptHistory.push(promptInput.value);
-    if (state.promptHistory.length > 50) state.promptHistory.shift();
-    localStorage.setItem('cac_prompt_history', JSON.stringify(state.promptHistory));
-    state.historyCursor = -1;
-    promptInput.value = '';
-    state.pendingImages = [];
-    renderPendingImages();
-    resizePrompt();
+    const submitBtn = e.target.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
     try {
       await api(`/api/sessions/${encodeURIComponent(id)}/send`, {
         method: 'POST', body: JSON.stringify({ text: txt, enter: true }),
       });
-    } catch (err) { showToast(err.message); }
+      state.promptHistory.push(draftText);
+      if (state.promptHistory.length > 50) state.promptHistory.shift();
+      localStorage.setItem('cac_prompt_history', JSON.stringify(state.promptHistory));
+      state.historyCursor = -1;
+      if (promptInput.value === draftText) promptInput.value = '';
+      state.pendingImages = [];
+      renderPendingImages();
+      resizePrompt();
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
   });
 
   document.querySelectorAll('.quick-key').forEach((btn) => {

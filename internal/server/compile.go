@@ -177,21 +177,28 @@ func (s *Server) handleCompile(w http.ResponseWriter, r *http.Request) {
 	var (
 		outMtime int64
 		statErr  error
+		staleErr error
 	)
 	if outputPath != "" {
 		if ofi, serr := os.Stat(outputPath); serr == nil {
-			outMtime = ofi.ModTime().Unix()
+			if ofi.ModTime().Before(fi.ModTime()) {
+				staleErr = fmt.Errorf("output %s is older than source %s (stale output)", filepath.Base(outputPath), filepath.Base(resolved))
+			} else {
+				outMtime = ofi.ModTime().Unix()
+			}
 		} else {
 			statErr = serr
 		}
 	}
 
-	if runErr != nil || statErr != nil {
+	if runErr != nil || statErr != nil || staleErr != nil {
 		msg := "compilation failed"
 		if ctx.Err() == context.DeadlineExceeded {
 			msg = fmt.Sprintf("compilation timed out after %ds", int(timeout.Seconds()))
 		} else if runErr != nil {
 			msg = runErr.Error()
+		} else if staleErr != nil {
+			msg = staleErr.Error()
 		} else if statErr != nil {
 			msg = fmt.Sprintf("expected output %s was not produced", filepath.Base(outputPath))
 		}
