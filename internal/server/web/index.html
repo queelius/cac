@@ -395,6 +395,51 @@
     }
     .toast.show { display: block; }
 
+    /* Popover menus (Customize + Session overflow) */
+    .popover-wrap { position: relative; display: inline-flex; align-items: center; }
+    .popover {
+      position: absolute; top: calc(100% + 6px); right: 0; min-width: 220px;
+      background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px;
+      box-shadow: 0 12px 36px rgba(0,0,0,.48); padding: 6px; z-index: 45;
+      display: none; flex-direction: column; gap: 2px;
+    }
+    .popover.open { display: flex; }
+    .popover.settings-pop { width: 290px; padding: 10px; gap: 8px; max-height: 82vh; overflow-y: auto; }
+    .menu-item {
+      width: 100%; text-align: left; background: transparent; border: none; border-radius: 5px;
+      padding: 6px 8px; font-size: 12px; color: var(--text);
+      display: flex; align-items: center; gap: 8px; justify-content: space-between;
+    }
+    .menu-item:hover { background: var(--bg-hover); }
+    .menu-item.danger { color: var(--exited); }
+    .menu-item.danger:hover { background: rgba(248,81,73,.14); }
+    .menu-hint { font-size: 10.5px; color: var(--muted); font-family: var(--mono); }
+    .menu-sep { height: 1px; background: var(--border); margin: 4px 2px; }
+    .settings-sec {
+      font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em;
+      color: var(--muted); padding: 2px 2px 0; display: flex; align-items: center; justify-content: space-between;
+    }
+    .settings-row { display: flex; align-items: center; gap: 6px; }
+    .settings-row select { flex: 1; min-width: 0; }
+    .pref-row {
+      display: flex; align-items: flex-start; gap: 8px; padding: 4px 5px; border-radius: 5px;
+      cursor: pointer; user-select: none;
+    }
+    .pref-row:hover { background: var(--bg-hover); }
+    .pref-row input { margin-top: 2px; cursor: pointer; }
+    .pref-label { font-size: 12px; color: var(--text); line-height: 1.25; }
+    .pref-desc { font-size: 10.5px; color: var(--muted); line-height: 1.25; }
+
+    /* Declarative UI customization: elements stay hidden unless their ui-* class is on <body> */
+    body:not(.ui-statusCounts)    [data-ui-pref="statusCounts"],
+    body:not(.ui-dashboard)       [data-ui-pref="dashboard"],
+    body:not(.ui-sidebarControls) [data-ui-pref="sidebarControls"],
+    body:not(.ui-tmuxButtons)     [data-ui-pref="tmuxButtons"],
+    body:not(.ui-metaButtons)     [data-ui-pref="metaButtons"],
+    body:not(.ui-utilButtons)     [data-ui-pref="utilButtons"],
+    body:not(.ui-quickKeys)       [data-ui-pref="quickKeys"],
+    body:not(.ui-composer)        [data-ui-pref="composer"] { display: none !important; }
+
     @media (max-width: 820px) {
       aside { position: fixed; top: 44px; bottom: 0; left: 0; z-index: 30; width: 82vw; max-width: 300px; }
       .resizer { display: none; }
@@ -409,38 +454,54 @@
   <header>
     <button id="btnToggleSidebar" title="Toggle sidebar (Alt+Shift+S)">☰</button>
     <span class="brand" title="ntmux is Not tmux (actually, it is tmux)">ntmux</span>
-    <div class="pill-group" id="statusCounts"></div>
+    <span id="connBadge" class="conn-badge">…</span>
+    <div class="pill-group" id="statusCounts" data-ui-pref="statusCounts"></div>
     <div class="spacer"></div>
-    <select id="themeSelect" class="hide-sm" title="Theme (~/.config/ntmux/themes/*.json)" style="padding:3px 6px;"></select>
-    <button id="btnPalette" class="hide-sm" title="Command palette (Alt+Shift+K)">⌘K</button>
-    <button id="btnNotify" title="Toggle desktop notifications">🔕</button>
     <button id="btnViewFocus" class="active-tab">Terminal</button>
     <button id="btnViewSplit" class="hide-sm" title="Two browser panes viewing two sessions side-by-side">2-Up</button>
     <button id="btnViewGrid">Grid</button>
-    <button id="btnViewDash" title="Fleet telemetry dashboard">Dashboard</button>
+    <button id="btnViewDash" data-ui-pref="dashboard" title="Fleet telemetry dashboard">Dashboard</button>
     <button id="btnQuickShell" class="primary" title="Open a new plain tmux shell session in 1 click">+ Shell</button>
     <button id="btnNew" title="New session with custom directory, host, name, or preset">+ New…</button>
-    <button id="btnLogout" style="display:none;" title="Sign out (clear session cookie)">🔒</button>
-    <a href="/llms.txt" target="_blank" class="hide-sm" style="color:var(--muted);text-decoration:none;font-family:var(--mono);font-size:11px;padding:0 3px;" title="LLM HTTP API documentation">/llms.txt</a>
-    <span id="connBadge" class="conn-badge">…</span>
+    <div class="popover-wrap">
+      <button id="btnSettings" title="Customize interface, theme, and settings">⚙</button>
+      <div class="popover settings-pop" id="settingsPopover">
+        <div class="settings-sec"><span>Appearance</span></div>
+        <div class="settings-row">
+          <select id="themeSelect" title="Theme (~/.config/ntmux/themes/*.json)"></select>
+        </div>
+        <button type="button" class="menu-item" id="btnNotify" title="Toggle desktop notifications">🔕 Notifications: Off</button>
+        <button type="button" class="menu-item" id="btnPalette"><span>Command Palette</span><span class="menu-hint">Alt+Shift+K</span></button>
+        <div class="menu-sep"></div>
+        <div class="settings-sec">
+          <span>Interface</span>
+          <button type="button" id="btnResetPrefs" style="padding:1px 6px;font-size:10.5px;">Reset</button>
+        </div>
+        <div id="uiPrefsList"></div>
+        <div class="menu-sep"></div>
+        <div class="settings-row" style="justify-content:space-between;padding:0 2px;">
+          <a href="/llms.txt" target="_blank" style="color:var(--muted);text-decoration:none;font-family:var(--mono);font-size:11px;" title="LLM HTTP API documentation">/llms.txt</a>
+          <button type="button" id="btnLogout" style="display:none;font-size:11px;padding:2px 8px;" title="Sign out (clear session cookie)">Sign out</button>
+        </div>
+      </div>
+    </div>
   </header>
 
   <div class="workspace">
     <aside id="sidebar">
       <div class="sidebar-top">
-        <input id="filterInput" type="search" placeholder="Filter…" />
-        <select id="groupSelect" title="Group sidebar by" style="width:auto;padding:3px 5px;">
+        <input id="filterInput" type="search" placeholder="Filter sessions…" />
+        <select id="groupSelect" data-ui-pref="sidebarControls" title="Group sidebar by" style="width:auto;padding:3px 5px;">
           <option value="flat">Flat</option>
           <option value="project">Project</option>
           <option value="tag">Tag</option>
         </select>
-        <select id="sortSelect" title="Sort order (pinned always stay on top)" style="width:auto;padding:3px 5px;">
+        <select id="sortSelect" data-ui-pref="sidebarControls" title="Sort order (pinned always stay on top)" style="width:auto;padding:3px 5px;">
           <option value="name">A–Z</option>
           <option value="recent">Recent</option>
           <option value="status">Status</option>
           <option value="created">New</option>
         </select>
-        <button id="btnRefresh" title="Refresh now">↻</button>
       </div>
       <div class="sidebar-controls" id="tagBar" style="display:none;"></div>
       <div class="session-list" id="sessionList"></div>
@@ -468,22 +529,42 @@
           <span class="term-note" id="activeNote" style="display:none;" title="Click to edit note"></span>
           <span class="term-sub" id="activeSub"></span>
           <div class="spacer"></div>
-          <button id="btnNewWin" title="New native tmux window (Ctrl-b c)">+Win</button>
-          <button id="btnSplitH" title="Split tmux pane side-by-side (Ctrl-b %)">Pane ⬌</button>
-          <button id="btnSplitV" title="Split tmux pane top/bottom (Ctrl-b &quot;)">Pane ⬍</button>
+          <button id="btnNewWin" data-ui-pref="tmuxButtons" title="New native tmux window (Ctrl-b c)">+Win</button>
+          <button id="btnSplitH" data-ui-pref="tmuxButtons" title="Split tmux pane side-by-side (Ctrl-b %)">Pane ⬌</button>
+          <button id="btnSplitV" data-ui-pref="tmuxButtons" title="Split tmux pane top/bottom (Ctrl-b &quot;)">Pane ⬍</button>
+          <button id="btnPinDir" data-ui-pref="metaButtons" title="Pin/unpin this session's directory in sidebar">📌 Pin Dir</button>
+          <button id="btnTags" data-ui-pref="metaButtons" title="Edit persistent multi-tags">Tags</button>
+          <button id="btnProject" data-ui-pref="metaButtons" title="Set persistent project label">Project</button>
+          <button id="btnNote" data-ui-pref="metaButtons" title="Add or edit session note">Note</button>
+          <button id="btnRename" data-ui-pref="metaButtons" title="Rename session">Rename</button>
+          <button id="btnLog" data-ui-pref="utilButtons" title="Download full scrollback log">Log</button>
+          <button id="btnCopyAttach" data-ui-pref="utilButtons" title="Copy tmux/ssh attach command">Copy CLI</button>
+          <button data-keys="C-c" class="quick-key" data-ui-pref="quickKeys" title="Send Ctrl-C">Ctrl-C</button>
+          <button data-keys="Escape" class="quick-key" data-ui-pref="quickKeys" title="Send Escape">Esc</button>
+          <button data-keys="y,Enter" class="quick-key" data-ui-pref="quickKeys" title="Send y + Enter">y↵</button>
+          <button id="btnRestart" data-ui-pref="utilButtons" title="Restart pane">Restart</button>
+          <button id="btnKill" data-ui-pref="utilButtons" class="danger" title="Kill session">Kill</button>
           <button id="btnReader" title="Workspace PDF / Markdown / Image Preview (Alt+Shift+M)">Preview</button>
-          <button id="btnPinDir" title="Pin/unpin this session's directory in sidebar">📌 Pin Dir</button>
-          <button id="btnTags" title="Edit persistent multi-tags">Tags</button>
-          <button id="btnProject" title="Set persistent project label">Project</button>
-          <button id="btnNote" title="Add or edit session note">Note</button>
-          <button id="btnRename" title="Rename session">Rename</button>
-          <button id="btnLog" title="Download full scrollback log">Log</button>
-          <button id="btnCopyAttach" title="Copy tmux/ssh attach command">Copy CLI</button>
-          <button data-keys="C-c" class="quick-key" title="Send Ctrl-C">Ctrl-C</button>
-          <button data-keys="Escape" class="quick-key" title="Send Escape">Esc</button>
-          <button data-keys="y,Enter" class="quick-key" title="Send y + Enter">y↵</button>
-          <button id="btnRestart" title="Restart pane">Restart</button>
-          <button id="btnKill" class="danger" title="Kill session">Kill</button>
+          <div class="popover-wrap">
+            <button id="btnSessionMenu" title="Session actions">⋯</button>
+            <div class="popover" id="sessionMenu">
+              <button type="button" class="menu-item" data-menu-click="btnNewWin"><span>New Window</span><span class="menu-hint">Ctrl-b c</span></button>
+              <button type="button" class="menu-item" data-menu-click="btnSplitH"><span>Split Side-by-Side</span><span class="menu-hint">Ctrl-b %</span></button>
+              <button type="button" class="menu-item" data-menu-click="btnSplitV"><span>Split Top / Bottom</span><span class="menu-hint">Ctrl-b "</span></button>
+              <div class="menu-sep"></div>
+              <button type="button" class="menu-item" id="menuToggleComposer"><span>Prompt Composer</span><span class="menu-hint">Alt+Shift+C</span></button>
+              <button type="button" class="menu-item" id="menuPinDir" data-menu-click="btnPinDir"><span>📌 Pin Directory</span></button>
+              <button type="button" class="menu-item" data-menu-click="btnRename"><span>Rename Session…</span></button>
+              <button type="button" class="menu-item" data-menu-click="btnProject"><span>Set Project…</span></button>
+              <button type="button" class="menu-item" data-menu-click="btnTags"><span>Edit Tags…</span></button>
+              <button type="button" class="menu-item" data-menu-click="btnNote"><span>Edit Note…</span></button>
+              <div class="menu-sep"></div>
+              <button type="button" class="menu-item" data-menu-click="btnCopyAttach"><span>Copy CLI Attach</span></button>
+              <button type="button" class="menu-item" data-menu-click="btnLog"><span>Download Log</span></button>
+              <button type="button" class="menu-item" data-menu-click="btnRestart"><span>Restart Pane</span></button>
+              <button type="button" class="menu-item danger" data-menu-click="btnKill"><span>Kill Session</span></button>
+            </div>
+          </div>
         </div>
         <div class="win-bar" id="winBar"></div>
 
@@ -530,20 +611,16 @@
           </div>
         </div>
 
-        <!-- Zero-blink Composer Dock (expands upward over bottom edge without resizing terminal PTY!) -->
-        <div class="composer-dock" id="composerDock" style="display:none;">
+        <!-- Zero-blink Composer Dock (off by default; toggle via ⋯ / ⚙ / Alt+Shift+C) -->
+        <div class="composer-dock" id="composerDock" data-ui-pref="composer" style="display:none;">
           <form class="composer-inner" id="promptForm">
             <div class="composer-attachments" id="composerAttachments" style="display:none;"></div>
             <div class="composer-row" id="composerRow">
-              <button type="button" id="btnToggleComposer" title="Collapse/expand composer">▾</button>
+              <button type="button" id="btnToggleComposer" title="Hide composer (Alt+Shift+C)">▾</button>
               <button type="button" id="btnUploadImg" title="Attach image (or Ctrl+V screenshot directly into box)">📎</button>
               <input type="file" id="imgFileInput" accept="image/*" style="display:none;" />
               <textarea id="promptInput" rows="1" placeholder="Compose prompt — Enter to send · Shift+Enter for newline · Ctrl+V to paste image · ↑/↓ history"></textarea>
               <button type="submit" class="primary">Send ↵</button>
-            </div>
-            <div class="composer-mini-bar" id="composerMini" style="display:none;">
-              <button type="button" id="btnExpandComposer" style="padding:1px 6px;font-size:11px;">▴ Show composer</button>
-              <span>Raw terminal mode (click terminal to type directly)</span>
             </div>
           </form>
         </div>
@@ -686,7 +763,7 @@
     groupBy: localStorage.getItem('cac_group') || 'flat', // 'flat' | 'project' | 'tag'
     activeTagFilter: '',
     notifyEnabled: localStorage.getItem('cac_notify') === '1',
-    composerCollapsed: localStorage.getItem('cac_composer_collapsed') === '1',
+    uiPrefs: {},
     readerOpen: false,
     readerTimer: null,
     previewFiles: [],
@@ -830,7 +907,7 @@
   function updateNotifyButton() {
     const btn = $('btnNotify');
     const on = state.notifyEnabled && 'Notification' in window && Notification.permission === 'granted';
-    btn.textContent = on ? '🔔' : '🔕';
+    btn.textContent = on ? '🔔 Notifications: On' : '🔕 Notifications: Off';
     btn.classList.toggle('active-tab', on);
   }
 
@@ -1155,6 +1232,8 @@
       pinDirBtn.classList.toggle('active-tab', isDirPinned);
       pinDirBtn.title = isDirPinned ? `Unpin ${s.cwd}` : `Pin ${s.cwd} to sidebar`;
     }
+    const menuPin = $('menuPinDir');
+    if (menuPin) menuPin.textContent = isDirPinned ? '📌 Unpin Directory' : '📌 Pin Directory';
 
     // Native tmux windows & panes bar (shown when session has >1 window or >1 pane)
     const wb = $('winBar');
@@ -2101,17 +2180,71 @@
     }
   }
 
-  function setComposerCollapsed(collapsed) {
-    state.composerCollapsed = collapsed;
-    localStorage.setItem('cac_composer_collapsed', collapsed ? '1' : '0');
-    $('composerDock').classList.toggle('collapsed', collapsed);
-    $('composerRow').style.display = collapsed ? 'none' : 'flex';
-    $('composerMini').style.display = collapsed ? 'flex' : 'none';
-    if (collapsed) $('composerAttachments').style.display = 'none';
-    else renderPendingImages();
+  // Structured UI customization: lean terminal-first defaults, saved per device in localStorage.
+  const UI_PREF_SCHEMA = [
+    { key: 'composer',        label: 'Prompt composer',          desc: 'Multi-line input & image bar below terminal', defaultVal: false },
+    { key: 'tmuxButtons',     label: 'Tmux window & split bar',  desc: '+Win, Pane ⬌, Pane ⬍ in terminal header',     defaultVal: false },
+    { key: 'metaButtons',     label: 'Session metadata buttons', desc: 'Pin Dir, Tags, Project, Note, Rename',        defaultVal: false },
+    { key: 'utilButtons',     label: 'Session utility buttons',  desc: 'Log, Copy CLI, Restart, Kill',                defaultVal: false },
+    { key: 'quickKeys',       label: 'Touch quick keys',         desc: 'Ctrl-C, Esc, y↵ (handy on mobile)',           defaultVal: false },
+    { key: 'statusCounts',    label: 'Header status counts',     desc: 'Waiting / working / idle pills in top bar',   defaultVal: false },
+    { key: 'dashboard',       label: 'Dashboard tab',            desc: 'Fleet telemetry breakdown tab',               defaultVal: false },
+    { key: 'sidebarControls', label: 'Sidebar group & sort',     desc: 'Flat/Project/Tag and sort dropdowns',         defaultVal: false },
+  ];
+
+  function loadUIPrefs() {
+    let saved = {};
+    try { saved = JSON.parse(localStorage.getItem('ntmux_ui_prefs') || '{}') || {}; } catch {}
+    const out = {};
+    for (const p of UI_PREF_SCHEMA) out[p.key] = (typeof saved[p.key] === 'boolean') ? saved[p.key] : p.defaultVal;
+    return out;
+  }
+
+  function applyUIPrefs() {
+    for (const p of UI_PREF_SCHEMA) {
+      document.body.classList.toggle('ui-' + p.key, !!state.uiPrefs[p.key]);
+    }
+    const mc = $('menuToggleComposer');
+    if (mc) mc.innerHTML = `<span>${state.uiPrefs.composer ? '✓ ' : ''}Prompt Composer</span><span class="menu-hint">Alt+Shift+C</span>`;
     setTimeout(() => refitAllPanes(true), 60);
   }
-  setComposerCollapsed(state.composerCollapsed);
+
+  function setUIPref(key, val) {
+    state.uiPrefs[key] = !!val;
+    localStorage.setItem('ntmux_ui_prefs', JSON.stringify(state.uiPrefs));
+    applyUIPrefs();
+    renderUIPrefs();
+    if (key === 'composer' && val) {
+      renderPendingImages();
+      setTimeout(() => $('promptInput').focus(), 40);
+    }
+  }
+
+  function renderUIPrefs() {
+    const box = $('uiPrefsList');
+    if (!box) return;
+    box.innerHTML = UI_PREF_SCHEMA.map((p) => `
+      <label class="pref-row">
+        <input type="checkbox" data-pref="${p.key}" ${state.uiPrefs[p.key] ? 'checked' : ''} />
+        <span>
+          <div class="pref-label">${escHTML(p.label)}</div>
+          <div class="pref-desc">${escHTML(p.desc)}</div>
+        </span>
+      </label>
+    `).join('');
+    box.querySelectorAll('input[data-pref]').forEach((cb) => {
+      cb.addEventListener('change', () => setUIPref(cb.dataset.pref, cb.checked));
+    });
+  }
+
+  function closePopovers() {
+    $('settingsPopover').classList.remove('open');
+    $('sessionMenu').classList.remove('open');
+  }
+
+  state.uiPrefs = loadUIPrefs();
+  applyUIPrefs();
+  renderUIPrefs();
 
   // Command Palette (Alt+K)
   function buildPaletteItems(q) {
@@ -2132,7 +2265,10 @@
       }
     }
     const actions = [
-      { label: '∑ Toggle KaTeX / Graphics Reader', hint: 'Alt+Shift+M', run: () => setReaderOpen(!state.readerOpen) },
+      { label: '∑ Toggle Workspace Preview', hint: 'Alt+Shift+M', run: () => setReaderOpen(!state.readerOpen) },
+      { label: 'Toggle Prompt Composer', hint: 'Alt+Shift+C', run: () => setUIPref('composer', !state.uiPrefs.composer) },
+      { label: '⚙ Customize Interface…', hint: 'settings', run: () => $('settingsPopover').classList.add('open') },
+      { label: '↻ Refresh sessions', hint: 'sync', run: () => { refreshSessions(); refreshPinnedDirs(); } },
       { label: '+ New session', hint: 'action', run: () => { $('newModal').classList.add('open'); $('newCwd').focus(); } },
       { label: 'View: Telemetry Dashboard', hint: 'view', run: () => setView('dash') },
       { label: 'View: Toggle Split (2-up)', hint: 'view', run: () => setView(state.view === 'split' ? 'focus' : 'split') },
@@ -2321,12 +2457,44 @@
   // Header & sidebar bindings
   $('themeSelect').addEventListener('change', (e) => applyTheme(e.target.value));
   $('btnToggleSidebar').addEventListener('click', () => setSidebarCollapsed(!$('sidebar').classList.contains('collapsed')));
-  $('btnPalette').addEventListener('click', openPalette);
+  $('btnPalette').addEventListener('click', () => { closePopovers(); openPalette(); });
   $('btnViewFocus').addEventListener('click', () => setView('focus'));
   $('btnViewSplit').addEventListener('click', () => setView(state.view === 'split' ? 'focus' : 'split'));
   $('btnViewGrid').addEventListener('click', () => setView('grid'));
   $('btnViewDash').addEventListener('click', () => setView('dash'));
-  $('btnRefresh').addEventListener('click', () => { refreshSessions(); refreshPinnedDirs(); });
+  $('btnSettings').addEventListener('click', (e) => {
+    e.stopPropagation();
+    const open = $('settingsPopover').classList.contains('open');
+    closePopovers();
+    if (!open) $('settingsPopover').classList.add('open');
+  });
+  $('btnSessionMenu').addEventListener('click', (e) => {
+    e.stopPropagation();
+    const open = $('sessionMenu').classList.contains('open');
+    closePopovers();
+    if (!open) $('sessionMenu').classList.add('open');
+  });
+  $('btnResetPrefs').addEventListener('click', () => {
+    localStorage.removeItem('ntmux_ui_prefs');
+    state.uiPrefs = loadUIPrefs();
+    applyUIPrefs();
+    renderUIPrefs();
+    showToast('Interface reset to defaults');
+  });
+  $('menuToggleComposer').addEventListener('click', () => {
+    closePopovers();
+    setUIPref('composer', !state.uiPrefs.composer);
+  });
+  document.querySelectorAll('#sessionMenu [data-menu-click]').forEach((item) => {
+    item.addEventListener('click', () => {
+      closePopovers();
+      const target = $(item.dataset.menuClick);
+      if (target) target.click();
+    });
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.popover-wrap')) closePopovers();
+  });
   $('btnReader').addEventListener('click', () => setReaderOpen(!state.readerOpen));
   $('btnReaderClose').addEventListener('click', () => setReaderOpen(false));
   $('btnReaderRefresh').addEventListener('click', () => refreshReader(true));
@@ -2377,8 +2545,12 @@
     } else if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && k === 's') {
       e.preventDefault();
       setSidebarCollapsed(!$('sidebar').classList.contains('collapsed'));
-    } else if (e.key === 'Escape' && $('paletteModal').classList.contains('open')) {
-      closePalette();
+    } else if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && k === 'c') {
+      e.preventDefault();
+      setUIPref('composer', !state.uiPrefs.composer);
+    } else if (e.key === 'Escape') {
+      if ($('paletteModal').classList.contains('open')) closePalette();
+      closePopovers();
     }
   });
   // Guard accidental Ctrl+W tab close while an active terminal is open (Chrome PWA app mode passes Ctrl+W straight through)
@@ -2524,8 +2696,7 @@
     if (e.target.files && e.target.files[0]) uploadImageFile(e.target.files[0]);
     e.target.value = '';
   });
-  $('btnToggleComposer').addEventListener('click', () => setComposerCollapsed(true));
-  $('btnExpandComposer').addEventListener('click', () => setComposerCollapsed(false));
+  $('btnToggleComposer').addEventListener('click', () => setUIPref('composer', false));
 
   $('promptForm').addEventListener('submit', async (e) => {
     e.preventDefault();

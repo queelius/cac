@@ -80,3 +80,12 @@ Makefile service controls: `make start`, `make stop`, `make restart`, `make stat
   - **Reverse proxy (Caddy / nginx / Cloudflare Tunnel):** run `ntmux serve --listen 127.0.0.1:7682 --token "$(ntmux token)" --trust-proxy` behind HTTPS.
   - **Direct native TLS:** `ntmux serve --listen 0.0.0.0:7682 --token "$(ntmux token)" --tls-cert fullchain.pem --tls-key privkey.pem`.
 
+---
+
+## Platform Support
+
+- **Linux:** First-class support, including `systemd` user services (`make service-install`, `make linger`, `make upgrade`). Run `make` to see all targets.
+- **macOS:** Runs natively wherever `tmux` and Go are installed (`make install && ntmux serve`).
+- **Windows:** Requires **WSL2** for the `ntmux` server (since `tmux` and PTYs are Unix-only). Windows browsers can connect directly to `http://localhost:7682` via WSL2 port forwarding, or to any remote Linux/macOS host.
+
+
