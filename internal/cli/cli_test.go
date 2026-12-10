@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/queelius/ntmux/internal/config"
+	"github.com/queelius/ntmux/internal/server"
 	"github.com/queelius/ntmux/internal/tmux"
 )
 
@@ -52,5 +53,38 @@ func TestCLICommands(t *testing.T) {
 	}
 	if code, _, errOut := runCLI("bogus"); code != 2 || !strings.Contains(errOut, "plain 'tmux'") {
 		t.Fatalf("expected exit 2 pointing to plain tmux, got code=%d err=%q", code, errOut)
+	}
+}
+
+func TestVersionReflectsServerVersion(t *testing.T) {
+	cfg := config.Default()
+	cfg.Socket = "test-sock"
+	runVersion := func(arg string) (int, string) {
+		var outBuf, errBuf bytes.Buffer
+		app := &App{Cfg: cfg, Out: &outBuf, Err: &errBuf}
+		return app.Dispatch(context.Background(), []string{arg}), outBuf.String()
+	}
+
+	if server.Version == "" {
+		t.Fatal("server.Version should not be empty")
+	}
+	for _, arg := range []string{"version", "--version"} {
+		code, out := runVersion(arg)
+		want := "ntmux " + server.Version + " "
+		if code != 0 || !strings.Contains(out, want) {
+			t.Fatalf("%s: expected %q in output, got code=%d out=%q", arg, want, code, out)
+		}
+	}
+
+	orig := server.Version
+	t.Cleanup(func() { server.Version = orig })
+	server.Version = "9.8.7-test"
+
+	for _, arg := range []string{"version", "--version"} {
+		code, out := runVersion(arg)
+		want := "ntmux 9.8.7-test "
+		if code != 0 || !strings.Contains(out, want) {
+			t.Fatalf("%s (injected): expected %q in output, got code=%d out=%q", arg, want, code, out)
+		}
 	}
 }

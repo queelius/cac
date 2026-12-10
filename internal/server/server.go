@@ -26,7 +26,8 @@ import (
 	"github.com/queelius/ntmux/internal/tmux"
 )
 
-const Version = "0.1.0"
+// Version is the reported ntmux version; overridden at link time via -ldflags -X.
+var Version = "0.2.0"
 
 // Server serves the HTTP/JSON API, SSE event stream, WebSocket PTY bridge, and embedded Web UI.
 type Server struct {

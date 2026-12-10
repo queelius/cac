@@ -42,7 +42,7 @@ jobs:
             stage="dist/ntmux-${TAG}-${GOOS}-${GOARCH}"
             mkdir -p "$stage"
             CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
-              go build -trimpath -ldflags="-s -w" -o "$stage/ntmux" ./cmd/ntmux
+              go build -trimpath -ldflags="-s -w -X github.com/queelius/ntmux/internal/server.Version=${TAG#v}" -o "$stage/ntmux" ./cmd/ntmux
             cp README.md LICENSE "$stage/"
             tar -C dist -czf "dist/ntmux-${TAG}-${GOOS}-${GOARCH}.tar.gz" "ntmux-${TAG}-${GOOS}-${GOARCH}"
             rm -rf "$stage"
