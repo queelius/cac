@@ -545,8 +545,8 @@
           <button data-keys="Escape" class="quick-key" data-ui-pref="quickKeys" title="Send Escape">Esc</button>
           <button data-keys="y,Enter" class="quick-key" data-ui-pref="quickKeys" title="Send y + Enter">y↵</button>
           <button id="btnRestart" data-ui-pref="utilButtons" title="Respawn active pane">Respawn</button>
-          <button id="btnKill" data-ui-pref="utilButtons" class="danger" title="Kill session">Kill</button>
           <button id="btnReader" title="Workspace PDF / Markdown / Image Preview (Alt+Shift+M)">Preview</button>
+          <button id="btnKill" class="danger" title="Kill session">Kill</button>
           <div class="popover-wrap">
             <button id="btnSessionMenu" title="Session actions">⋯</button>
             <div class="popover" id="sessionMenu">
@@ -2513,7 +2513,7 @@
     { key: 'composer',        cfg: 'composer',         label: 'Prompt composer',          desc: 'Multi-line input & image bar below terminal', defaultVal: false },
     { key: 'tmuxButtons',     cfg: 'tmux_buttons',     label: 'Tmux window & split bar',  desc: '+Win, Pane ⬌, Pane ⬍ in terminal header',     defaultVal: false },
     { key: 'metaButtons',     cfg: 'meta_buttons',     label: 'Session metadata buttons', desc: 'Pin Dir, Tags, Project, Note, Rename',        defaultVal: false },
-    { key: 'utilButtons',     cfg: 'util_buttons',     label: 'Session utility buttons',  desc: 'Log, Copy CLI, Restart, Kill',                defaultVal: false },
+    { key: 'utilButtons',     cfg: 'util_buttons',     label: 'Session utility buttons',  desc: 'Log, Copy CLI, Respawn',                      defaultVal: false },
     { key: 'quickKeys',       cfg: 'quick_keys',       label: 'Touch quick keys',         desc: 'Ctrl-C, Esc, y↵ (handy on mobile)',           defaultVal: false },
     { key: 'statusCounts',    cfg: 'status_counts',    label: 'Header status counts',     desc: 'Waiting / working / idle pills in top bar',   defaultVal: false },
     { key: 'dashboard',       cfg: 'dashboard',        label: 'Dashboard tab',            desc: 'Fleet telemetry breakdown tab',               defaultVal: false },
