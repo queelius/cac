@@ -183,6 +183,9 @@ func (a *App) cmdServe(ctx context.Context, args []string) int {
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+		// No ReadTimeout/WriteTimeout here: they would cut off the event stream, long polls
+		// and terminal sockets. Request bodies get their own deadline in the server package.
 	}
 
 	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
