@@ -2739,6 +2739,7 @@
   // Structured UI customization: server [ui] defaults from config.toml, overridden per device in localStorage.
   const UI_PREF_SCHEMA = [
     { key: 'confirmDestructive', cfg: 'confirm_destructive', label: 'Confirm before killing',   desc: 'Prompt before Kill, Respawn, or closing windows/panes', defaultVal: true },
+    { key: 'warnOnClose',        cfg: 'warn_on_close',       label: 'Warn before closing tab',  desc: 'Guard against accidental Ctrl+W closing the tab',       defaultVal: false },
     { key: 'composer',           cfg: 'composer',            label: 'Prompt composer',          desc: 'Multi-line input & image bar below terminal', defaultVal: false },
     { key: 'tmuxButtons',     cfg: 'tmux_buttons',     label: 'Tmux window & split bar',  desc: '+Win, Pane ⬌, Pane ⬍ in terminal header',     defaultVal: false },
     { key: 'metaButtons',     cfg: 'meta_buttons',     label: 'Session metadata buttons', desc: 'Pin Dir, Tags, Project, Note, Rename',        defaultVal: false },
@@ -3361,9 +3362,13 @@
       closePopovers();
     }
   });
-  // Guard accidental Ctrl+W tab close while an active terminal is open (Chrome PWA app mode passes Ctrl+W straight through)
+  // Only warn before closing the tab if there is an unsent composer draft,
+  // or if the user opted in to warnOnClose while an active terminal WebSocket is open.
   window.addEventListener('beforeunload', (e) => {
-    if (state.panes[0].ws && state.panes[0].ws.readyState === WebSocket.OPEN) {
+    const pi = $('promptInput');
+    const hasDraft = (pi && pi.value.trim() !== '') || state.pendingImages.length > 0;
+    const hasActiveWS = state.panes.some((p) => p.ws && p.ws.readyState === WebSocket.OPEN);
+    if (hasDraft || (state.uiPrefs.warnOnClose && hasActiveWS)) {
       e.preventDefault();
       e.returnValue = '';
     }

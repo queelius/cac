@@ -43,6 +43,7 @@ type UIConfig struct {
 	SortBy             string `toml:"sort_by" json:"sort_by"`
 	GroupBy            string `toml:"group_by" json:"group_by"`
 	ConfirmDestructive bool   `toml:"confirm_destructive" json:"confirm_destructive"`
+	WarnOnClose        bool   `toml:"warn_on_close" json:"warn_on_close"`
 	AutoCompile        bool   `toml:"auto_compile" json:"auto_compile"`
 	Composer           bool   `toml:"composer" json:"composer"`
 	TmuxButtons        bool   `toml:"tmux_buttons" json:"tmux_buttons"`
@@ -362,6 +363,7 @@ description = "Antigravity CLI agent"
 # sort_by = "name"          # name | recent | status | created
 # group_by = "flat"           # flat | project
 # confirm_destructive = true  # prompt before Kill, Respawn, or closing windows/panes
+# warn_on_close = false       # warn before closing the browser tab while a terminal is open
 # auto_compile = false        # auto-compile .tex/.typ/.dot on save in Preview
 # composer = false          # prompt composer dock below terminal
 # tmux_buttons = false      # +Win, Pane ⬌, Pane ⬍ in terminal bar

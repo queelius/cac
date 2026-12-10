@@ -683,6 +683,62 @@ const jsonRes = (obj, status = 200) => Promise.resolve({ ok: status >= 200 && st
   pinApp.loc.pathname = '/s/frodo-demo%40frodo';
   assert.strictEqual(pinApp.ctx.__test.parseRoute().id, 'frodo-demo@frodo', 'parseRoute should still decode %40');
 
+  // 12. beforeunload close guard: silent by default even with open WS; warns on unsent composer draft/images or explicit warnOnClose + open WS.
+  async function fireBeforeUnload(app) {
+    let prevented = false;
+    const ev = { preventDefault() { prevented = true; } };
+    await app.ctx.dispatchWin('beforeunload', ev);
+    return { prevented, returnValue: ev.returnValue };
+  }
+  const unloadApp = boot({ pathname: '/', fetchImpl: baseFetch });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.strictEqual(unloadApp.ctx.__test.state.panes[0].ws.readyState, 1, 'sanity: pane 0 WS should be open');
+  assert.strictEqual(unloadApp.ctx.__test.state.uiPrefs.warnOnClose, false, 'warnOnClose should default to false');
+
+  // Idle with open WS and empty (or whitespace-only) composer must NOT prevent default.
+  let unloadRes = await fireBeforeUnload(unloadApp);
+  assert.strictEqual(unloadRes.prevented, false, 'beforeunload must not preventDefault when idle with default settings');
+  assert.strictEqual(unloadRes.returnValue, undefined, 'beforeunload must not set returnValue when idle');
+  unloadApp.els.promptInput.value = '   \n\t  ';
+  unloadRes = await fireBeforeUnload(unloadApp);
+  assert.strictEqual(unloadRes.prevented, false, 'whitespace-only draft must not trigger beforeunload');
+
+  // Non-empty composer draft MUST prevent default.
+  unloadApp.els.promptInput.value = 'unsent draft';
+  unloadRes = await fireBeforeUnload(unloadApp);
+  assert.strictEqual(unloadRes.prevented, true, 'non-empty promptInput must preventDefault on beforeunload');
+  assert.strictEqual(unloadRes.returnValue, '', 'non-empty promptInput must set returnValue on beforeunload');
+  unloadApp.els.promptInput.value = '';
+
+  // Pending composer image attachment MUST prevent default.
+  unloadApp.ctx.__test.state.pendingImages = [{ path: '/tmp/shot.png', url: '/api/file?path=/tmp/shot.png' }];
+  unloadRes = await fireBeforeUnload(unloadApp);
+  assert.strictEqual(unloadRes.prevented, true, 'pendingImages must preventDefault on beforeunload');
+  unloadApp.ctx.__test.state.pendingImages = [];
+
+  // Enabling warnOnClose with an open WS MUST prevent default, and with closed WS must NOT.
+  unloadApp.ctx.__test.setUIPref('warnOnClose', true);
+  unloadRes = await fireBeforeUnload(unloadApp);
+  assert.strictEqual(unloadRes.prevented, true, 'warnOnClose=true with open WS must preventDefault');
+  assert.strictEqual(unloadRes.returnValue, '', 'warnOnClose=true with open WS must set returnValue');
+
+  unloadApp.ctx.__test.state.panes[0].ws.close();
+  unloadRes = await fireBeforeUnload(unloadApp);
+  assert.strictEqual(unloadRes.prevented, false, 'warnOnClose=true with no open WS must not preventDefault');
+
+  // Server default warn_on_close=true is honored when no localStorage override is set.
+  const unloadServerDefault = boot({
+    pathname: '/',
+    fetchImpl: (url) => {
+      if (url === '/api/presets') return jsonRes({ presets: { shell: {} }, hosts: ['local'], ui: { warn_on_close: true } });
+      return baseFetch(url);
+    },
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.strictEqual(unloadServerDefault.ctx.__test.state.uiPrefs.warnOnClose, true, 'server warn_on_close=true should enable warnOnClose');
+  unloadRes = await fireBeforeUnload(unloadServerDefault);
+  assert.strictEqual(unloadRes.prevented, true, 'server warn_on_close=true with open WS must preventDefault');
+
   console.log('ALL_UI_REGRESSIONS_OK');
 })().catch((e) => { console.error(e); process.exit(1); });
 `

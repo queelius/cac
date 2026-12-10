@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -13,6 +14,12 @@ func TestDefaultConfig(t *testing.T) {
 	}
 	if !cfg.UI.ConfirmDestructive {
 		t.Fatal("expected ConfirmDestructive to default to true")
+	}
+	if cfg.UI.WarnOnClose {
+		t.Fatal("expected WarnOnClose to default to false")
+	}
+	if !strings.Contains(SampleTOML(), "# warn_on_close = false") {
+		t.Fatal("expected SampleTOML to document warn_on_close = false")
 	}
 	for _, preset := range []string{"claude", "codex", "agy", "shell"} {
 		if _, ok := cfg.Presets[preset]; !ok {
@@ -83,6 +90,7 @@ font_size = 15
 sort_by = "recent"
 group_by = "project"
 confirm_destructive = false
+warn_on_close = true
 auto_compile = true
 composer = true
 tmux_buttons = true
@@ -108,7 +116,7 @@ cmd = ["cc", "-Wall", "-fsyntax-only", "{file}"]
 	if cfg.UI.Theme != "nord" || cfg.UI.FontSize != 15 || cfg.UI.SortBy != "recent" || cfg.UI.GroupBy != "project" {
 		t.Fatalf("unexpected UI config: %+v", cfg.UI)
 	}
-	if cfg.UI.ConfirmDestructive || !cfg.UI.AutoCompile || !cfg.UI.Composer || !cfg.UI.TmuxButtons || cfg.UI.QuickKeys {
+	if cfg.UI.ConfirmDestructive || !cfg.UI.WarnOnClose || !cfg.UI.AutoCompile || !cfg.UI.Composer || !cfg.UI.TmuxButtons || cfg.UI.QuickKeys {
 		t.Fatalf("unexpected UI toggles: %+v", cfg.UI)
 	}
 	tex, ok := cfg.CompilerFor(".TEX")
