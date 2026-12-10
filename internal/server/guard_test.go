@@ -83,9 +83,22 @@ func TestRequestGuardHostAllowList(t *testing.T) {
 		map[string]string{"Origin": "https://evil.example", "Content-Type": "application/json"}, `{"token":"tok"}`).Code; got != http.StatusForbidden {
 		t.Errorf("token mode, cross-site login: got %d, want 403", got)
 	}
+	// Behind a TLS-terminating proxy the browser's Origin is https. It counts as
+	// same-origin only when the proxy is trusted and says the request was https.
+	proxied := map[string]string{"Origin": "https://ntmux.example.net", "Content-Type": "application/json"}
+	if got := guardDo(st, "POST", "/api/auth/login", "ntmux.example.net", proxied, `{"token":"tok"}`).Code; got != http.StatusForbidden {
+		t.Errorf("token mode, https Origin on a plain-http request: got %d, want 403", got)
+	}
 	st.Cfg.TrustProxy = true
-	if got := guardDo(st, "POST", "/api/auth/login", "127.0.0.1:7682",
-		map[string]string{"Origin": "https://ntmux.example.net", "X-Forwarded-Host": "ntmux.example.net", "Content-Type": "application/json"}, `{"token":"tok"}`).Code; got != http.StatusOK {
+	proxied["X-Forwarded-Proto"] = "https"
+	if got := guardDo(st, "POST", "/api/auth/login", "ntmux.example.net", proxied, `{"token":"tok"}`).Code; got != http.StatusOK {
 		t.Errorf("token mode, proxied same-origin login: got %d, want 200", got)
+	}
+	// An origin listed in allowed_origins is accepted whatever Host the proxy passes on.
+	st.Cfg.TrustProxy = false
+	st.Cfg.AllowedOrigins = []string{"https://ntmux.example.net"}
+	if got := guardDo(st, "POST", "/api/auth/login", "127.0.0.1:7682",
+		map[string]string{"Origin": "https://ntmux.example.net", "Content-Type": "application/json"}, `{"token":"tok"}`).Code; got != http.StatusOK {
+		t.Errorf("token mode, allow-listed origin: got %d, want 200", got)
 	}
 }

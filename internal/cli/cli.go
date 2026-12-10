@@ -22,10 +22,11 @@ import (
 
 // App encapsulates CLI dependencies for clean testing.
 type App struct {
-	Cfg    *config.Config
-	Client *tmux.Client
-	Out    io.Writer
-	Err    io.Writer
+	Cfg        *config.Config
+	ConfigPath string
+	Client     *tmux.Client
+	Out        io.Writer
+	Err        io.Writer
 }
 
 // Run parses global flags and dispatches the subcommand, returning a POSIX exit code.
@@ -69,13 +70,22 @@ func Run(args []string) int {
 		cfg.Socket = socket
 	}
 
+	resolvedCfgPath := cfgPath
+	if resolvedCfgPath == "" {
+		if envPath := os.Getenv("NTMUX_CONFIG"); envPath != "" {
+			resolvedCfgPath = envPath
+		} else {
+			resolvedCfgPath = config.DefaultConfigPath()
+		}
+	}
 	runner := tmux.NewExecRunner(cfg, verbose)
 	client := tmux.NewClient(cfg, runner)
 	app := &App{
-		Cfg:    cfg,
-		Client: client,
-		Out:    os.Stdout,
-		Err:    os.Stderr,
+		Cfg:        cfg,
+		ConfigPath: resolvedCfgPath,
+		Client:     client,
+		Out:        os.Stdout,
+		Err:        os.Stderr,
 	}
 	return app.Dispatch(context.Background(), rest)
 }
@@ -217,15 +227,19 @@ func (a *App) cmdConfig(args []string) int {
 	if len(args) > 0 {
 		sub = args[0]
 	}
+	activeCfgPath := a.ConfigPath
+	if activeCfgPath == "" {
+		activeCfgPath = config.DefaultConfigPath()
+	}
 	switch sub {
 	case "path":
-		fmt.Fprintf(a.Out, "config:    %s\n", config.DefaultConfigPath())
+		fmt.Fprintf(a.Out, "config:    %s\n", activeCfgPath)
 		fmt.Fprintf(a.Out, "tmux.conf: %s\n", a.Cfg.TmuxConf)
 		fmt.Fprintf(a.Out, "themes:    %s\n", themes.DefaultDir())
 		fmt.Fprintf(a.Out, "socket:    %s\n", a.Cfg.Socket)
 		return 0
 	case "init":
-		cfgPath := config.DefaultConfigPath()
+		cfgPath := activeCfgPath
 		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
 			fmt.Fprintf(a.Err, "ntmux config init: %v\n", err)
 			return 1

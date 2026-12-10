@@ -72,3 +72,23 @@ func TestStorePinnedDirsCRUDAndRepoint(t *testing.T) {
 		t.Fatalf("expected 0 pinned dirs after unpin, got %+v", rem)
 	}
 }
+
+func TestRepointDirDeduplicatesAndMergesTags(t *testing.T) {
+	st := Open(t.TempDir() + "/meta.json")
+	if _, err := st.PinDir(PinnedDir{Host: "local", Dir: "/tmp/old", Tags: []string{"a"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.PinDir(PinnedDir{Host: "local", Dir: "/tmp/new", Tags: []string{"b"}}); err != nil {
+		t.Fatal(err)
+	}
+	merged, err := st.RepointDir("local", "/tmp/old", "/tmp/new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.ListPinnedDirs()) != 1 {
+		t.Fatalf("expected deduplicated 1 pinned dir, got %d", len(st.ListPinnedDirs()))
+	}
+	if len(merged.Tags) != 2 {
+		t.Fatalf("expected merged tags [a b], got %v", merged.Tags)
+	}
+}

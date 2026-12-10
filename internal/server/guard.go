@@ -89,39 +89,18 @@ func hostOnly(hostport string) string {
 
 // isCrossSite reports whether a browser marked the request as coming from
 // another origin. Non-browser clients (curl, scripts, agents) send neither
-// header and pass.
+// header and pass. A request that carries an Origin is judged by checkWSOrigin
+// (security.go), the one definition of "same origin" in this package: scheme
+// and host must match, or the origin must be listed in allowed_origins.
 func (s *Server) isCrossSite(r *http.Request) bool {
-	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-		return !s.originAllowed(r, origin)
+	if strings.TrimSpace(r.Header.Get("Origin")) != "" {
+		return !s.checkWSOrigin(r)
 	}
 	switch strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))) {
 	case "cross-site", "same-site":
 		// same-site still means another origin (for example another port on
 		// localhost), so it is refused too.
 		return true
-	}
-	return false
-}
-
-// originAllowed accepts an Origin that names this server (its Host header, or
-// X-Forwarded-Host behind a trusted proxy) or one listed in allowed_origins.
-func (s *Server) originAllowed(r *http.Request, origin string) bool {
-	u, err := url.Parse(origin)
-	if err != nil || u.Host == "" {
-		return false // includes the opaque origin "null"
-	}
-	if strings.EqualFold(u.Host, r.Host) {
-		return true
-	}
-	if s.Cfg.TrustProxy {
-		if fh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); fh != "" && strings.EqualFold(u.Host, fh) {
-			return true
-		}
-	}
-	for _, allowed := range s.Cfg.AllowedOrigins {
-		if strings.EqualFold(strings.TrimRight(strings.TrimSpace(allowed), "/"), origin) {
-			return true
-		}
 	}
 	return false
 }
