@@ -35,6 +35,24 @@ type CompilerConfig struct {
 	TimeoutSec int      `toml:"timeout_sec" json:"timeout_sec,omitempty"`
 }
 
+// UIConfig sets server-wide Web UI defaults. Individual browsers can still override
+// any setting locally via the Customize (⚙) popover.
+type UIConfig struct {
+	Theme           string `toml:"theme" json:"theme"`
+	FontSize        int    `toml:"font_size" json:"font_size"`
+	SortBy          string `toml:"sort_by" json:"sort_by"`
+	GroupBy         string `toml:"group_by" json:"group_by"`
+	AutoCompile     bool   `toml:"auto_compile" json:"auto_compile"`
+	Composer        bool   `toml:"composer" json:"composer"`
+	TmuxButtons     bool   `toml:"tmux_buttons" json:"tmux_buttons"`
+	MetaButtons     bool   `toml:"meta_buttons" json:"meta_buttons"`
+	UtilButtons     bool   `toml:"util_buttons" json:"util_buttons"`
+	QuickKeys       bool   `toml:"quick_keys" json:"quick_keys"`
+	StatusCounts    bool   `toml:"status_counts" json:"status_counts"`
+	Dashboard       bool   `toml:"dashboard" json:"dashboard"`
+	SidebarControls bool   `toml:"sidebar_controls" json:"sidebar_controls"`
+}
+
 // Config holds the runtime configuration for ntmux.
 type Config struct {
 	Socket         string                    `toml:"socket" json:"socket"`
@@ -45,6 +63,7 @@ type Config struct {
 	TrustProxy     bool                      `toml:"trust_proxy" json:"-"`
 	AllowedOrigins []string                  `toml:"allowed_origins" json:"-"`
 	TmuxConf       string                    `toml:"tmux_conf" json:"tmux_conf"`
+	UI             UIConfig                  `toml:"ui" json:"ui"`
 	Presets        map[string]Preset         `toml:"presets" json:"presets"`
 	Hosts          map[string]HostConfig     `toml:"hosts" json:"hosts"`
 	Compilers      map[string]CompilerConfig `toml:"compilers" json:"compilers"`
@@ -74,6 +93,12 @@ func Default() *Config {
 		Socket:   "default",
 		Listen:   "127.0.0.1:7682",
 		TmuxConf: filepath.Join(dir, "tmux.conf"),
+		UI: UIConfig{
+			Theme:    "gruvbox-dark",
+			FontSize: 13,
+			SortBy:   "name",
+			GroupBy:  "flat",
+		},
 		Presets: map[string]Preset{
 			"claude": {
 				Cmd:         []string{"claude"},
@@ -142,8 +167,9 @@ func Load(path string) (*Config, error) {
 	}
 
 	if data, err := os.ReadFile(path); err == nil {
-		var fileCfg Config
-		if err := toml.Unmarshal(data, &fileCfg); err != nil {
+		// Pre-seed UI with defaults so toml.Decode only overwrites keys present in the file.
+		fileCfg := Config{UI: cfg.UI}
+		if _, err := toml.Decode(string(data), &fileCfg); err != nil {
 			return nil, fmt.Errorf("parse %s: %w", path, err)
 		}
 		if fileCfg.Socket != "" {
@@ -170,6 +196,19 @@ func Load(path string) (*Config, error) {
 		if fileCfg.TmuxConf != "" {
 			cfg.TmuxConf = expandHome(fileCfg.TmuxConf)
 		}
+		if fileCfg.UI.FontSize < 9 || fileCfg.UI.FontSize > 28 {
+			fileCfg.UI.FontSize = cfg.UI.FontSize
+		}
+		if fileCfg.UI.Theme == "" {
+			fileCfg.UI.Theme = cfg.UI.Theme
+		}
+		if fileCfg.UI.SortBy == "" {
+			fileCfg.UI.SortBy = cfg.UI.SortBy
+		}
+		if fileCfg.UI.GroupBy == "" {
+			fileCfg.UI.GroupBy = cfg.UI.GroupBy
+		}
+		cfg.UI = fileCfg.UI
 		for k, v := range fileCfg.Presets {
 			cfg.Presets[k] = v
 		}
@@ -280,6 +319,30 @@ description = "OpenAI Codex CLI agent"
 [presets.agy]
 cmd = ["agy"]
 description = "Antigravity CLI agent"
+
+# Web UI defaults (individual browsers can still override locally via ⚙).
+# [ui]
+# theme = "gruvbox-dark"
+# font_size = 13
+# sort_by = "name"          # name | recent | status | created
+# group_by = "flat"         # flat | project | tag
+# auto_compile = false      # auto-compile .tex/.typ/.dot on save in Preview
+# composer = false          # prompt composer dock below terminal
+# tmux_buttons = false      # +Win, Pane ⬌, Pane ⬍ in terminal bar
+# meta_buttons = false      # Pin Dir, Tags, Project, Note, Rename in terminal bar
+# util_buttons = false      # Log, Copy CLI, Restart, Kill in terminal bar
+# quick_keys = false        # Ctrl-C, Esc, y↵ touch buttons
+# status_counts = false     # header status count pills
+# dashboard = false         # Dashboard tab in header
+# sidebar_controls = false  # sidebar group & sort dropdowns
+
+# Preview compilers (built-in defaults: tex -> .pdf, typ -> .pdf, dot -> .svg).
+# Placeholders: {file}, {path}, {stem}, {dir}, {output}. Set cmd = [] to disable.
+#
+# [compilers.tex]
+# cmd = ["latexmk", "-pdf", "-interaction=nonstopmode", "-halt-on-error", "-no-shell-escape", "{file}"]
+# output_ext = ".pdf"
+# timeout_sec = 30
 
 # Add remote SSH hosts here (zero daemon needed on remote — just ssh + tmux).
 #

@@ -179,6 +179,11 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	s.assets.index.serve(w, r, cacheRevalidate)
 }
 
+// handleSPA serves the Web UI shell for client-routed view URLs (/s/{id}, /split, /grid, /dashboard).
+func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
+	s.assets.index.serve(w, r, cacheRevalidate)
+}
+
 // handleStatic serves /static/{version}/{path...}. A matching version is cached forever;
 // a stale version (an old tab after an upgrade) still gets the current file, revalidated.
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {

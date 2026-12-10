@@ -69,3 +69,55 @@ default_dir = "/work"
 		t.Fatalf("unexpected adhoc host: %+v", adhoc)
 	}
 }
+
+func TestLoadUIAndCompilersConfig(t *testing.T) {
+	dir := t.TempDir()
+	cfgFile := filepath.Join(dir, "config.toml")
+	content := `
+[ui]
+theme = "nord"
+font_size = 15
+sort_by = "recent"
+group_by = "project"
+auto_compile = true
+composer = true
+tmux_buttons = true
+
+[compilers.tex]
+cmd = ["xelatex", "-interaction=nonstopmode", "-no-shell-escape", "{file}"]
+output_ext = "pdf"
+timeout_sec = 45
+
+[compilers.dot]
+cmd = []
+
+[compilers.c]
+cmd = ["cc", "-Wall", "-fsyntax-only", "{file}"]
+`
+	if err := os.WriteFile(cfgFile, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(cfgFile)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.UI.Theme != "nord" || cfg.UI.FontSize != 15 || cfg.UI.SortBy != "recent" || cfg.UI.GroupBy != "project" {
+		t.Fatalf("unexpected UI config: %+v", cfg.UI)
+	}
+	if !cfg.UI.AutoCompile || !cfg.UI.Composer || !cfg.UI.TmuxButtons || cfg.UI.QuickKeys {
+		t.Fatalf("unexpected UI toggles: %+v", cfg.UI)
+	}
+	tex, ok := cfg.CompilerFor(".TEX")
+	if !ok || tex.Cmd[0] != "xelatex" || tex.OutputExt != ".pdf" || tex.TimeoutSec != 45 {
+		t.Fatalf("unexpected tex compiler: ok=%v %+v", ok, tex)
+	}
+	if _, ok := cfg.CompilerFor(".dot"); ok {
+		t.Fatal("expected dot compiler to be disabled when cmd = []")
+	}
+	if _, ok := cfg.CompilerFor(".typ"); !ok {
+		t.Fatal("expected built-in typ compiler to remain merged")
+	}
+	if cComp, ok := cfg.CompilerFor("c"); !ok || cComp.Cmd[0] != "cc" {
+		t.Fatalf("expected custom c compiler, got ok=%v %+v", ok, cComp)
+	}
+}

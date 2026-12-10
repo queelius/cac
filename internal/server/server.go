@@ -146,8 +146,12 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) routes() {
-	// Public shell, PWA manifest, login, and minimal health check
+	// Public shell, client-routed views, PWA manifest, login, and minimal health check
 	s.mux.HandleFunc("GET /", s.handleIndex)
+	s.mux.HandleFunc("GET /s/{id}", s.handleSPA)
+	s.mux.HandleFunc("GET /split", s.handleSPA)
+	s.mux.HandleFunc("GET /grid", s.handleSPA)
+	s.mux.HandleFunc("GET /dashboard", s.handleSPA)
 	s.mux.HandleFunc("GET /reader.js", s.handleReaderJS)
 	s.mux.HandleFunc("GET /static/{version}/{path...}", s.handleStatic)
 	s.mux.HandleFunc("GET /manifest.json", s.handleManifest)
@@ -270,6 +274,7 @@ func (s *Server) handlePresets(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"presets": s.Cfg.Presets,
 		"hosts":   append([]string{"local"}, s.Cfg.HostNames()...),
+		"ui":      s.Cfg.UI,
 	})
 }
 

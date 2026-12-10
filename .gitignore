@@ -3,6 +3,8 @@
 *.test
 *.out
 coverage.txt
+*.swp
+*.swo
 examples/*.aux
 examples/*.log
 examples/*.fls

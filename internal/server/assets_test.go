@@ -211,3 +211,28 @@ func TestStaticAssetServing(t *testing.T) {
 		t.Fatalf("/reader.js: %d", res.StatusCode)
 	}
 }
+
+func TestSPAViewRoutes(t *testing.T) {
+	srv := newAssetTestServer(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	for _, p := range []string{"/", "/s/demo", "/s/train@gpu01", "/split", "/grid", "/dashboard"} {
+		res, err := http.Get(ts.URL + p)
+		if err != nil {
+			t.Fatalf("GET %s: %v", p, err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusOK || !strings.Contains(res.Header.Get("Content-Type"), "text/html") {
+			t.Fatalf("GET %s: expected 200 text/html, got %d %q", p, res.StatusCode, res.Header.Get("Content-Type"))
+		}
+	}
+	res, err := http.Get(ts.URL + "/does-not-exist")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown route: expected 404, got %d", res.StatusCode)
+	}
+}
