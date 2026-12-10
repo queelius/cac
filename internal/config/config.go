@@ -58,6 +58,7 @@ type Config struct {
 	Socket         string                    `toml:"socket" json:"socket"`
 	Listen         string                    `toml:"listen" json:"listen"`
 	Token          string                    `toml:"token" json:"-"`
+	TokenWarning   string                    `toml:"-" json:"-"` // set by Load when other accounts can read the token's config file
 	TLSCert        string                    `toml:"tls_cert" json:"-"`
 	TLSKey         string                    `toml:"tls_key" json:"-"`
 	TrustProxy     bool                      `toml:"trust_proxy" json:"-"`
@@ -180,6 +181,10 @@ func Load(path string) (*Config, error) {
 		}
 		if fileCfg.Token != "" {
 			cfg.Token = fileCfg.Token
+			// Remember when other accounts on this machine can read the file that holds the token.
+			if fi, err := os.Stat(path); err == nil && fi.Mode().Perm()&0o077 != 0 {
+				cfg.TokenWarning = fmt.Sprintf("%s holds the auth token but is readable by other users (mode %04o); run: chmod 600 %s", path, fi.Mode().Perm(), path)
+			}
 		}
 		if fileCfg.TLSCert != "" {
 			cfg.TLSCert = expandHome(fileCfg.TLSCert)
@@ -242,6 +247,7 @@ func Load(path string) (*Config, error) {
 	}
 	if v := os.Getenv("NTMUX_TOKEN"); v != "" {
 		cfg.Token = v
+		cfg.TokenWarning = ""
 	}
 	if v := os.Getenv("NTMUX_TLS_CERT"); v != "" {
 		cfg.TLSCert = expandHome(v)
@@ -360,4 +366,31 @@ func expandHome(p string) string {
 		}
 	}
 	return p
+}
+
+// ReadTokenFile reads an auth token from the first non-empty line of path. The second result is
+// a warning to show the user when the file can be read by other accounts.
+func ReadTokenFile(path string) (token, warning string, err error) {
+	path = expandHome(path)
+	fi, err := os.Stat(path)
+	if err != nil {
+		return "", "", err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", "", err
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			token = line
+			break
+		}
+	}
+	if token == "" {
+		return "", "", fmt.Errorf("%s contains no token", path)
+	}
+	if fi.Mode().Perm()&0o077 != 0 {
+		warning = fmt.Sprintf("%s holds the auth token but is readable by other users (mode %04o); run: chmod 600 %s", path, fi.Mode().Perm(), path)
+	}
+	return token, warning, nil
 }

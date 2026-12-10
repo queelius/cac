@@ -1,6 +1,7 @@
 package meta
 
 import (
+	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -70,5 +71,32 @@ func TestStorePinnedDirsCRUDAndRepoint(t *testing.T) {
 	}
 	if rem := Open(p).ListPinnedDirs(); len(rem) != 0 {
 		t.Fatalf("expected 0 pinned dirs after unpin, got %+v", rem)
+	}
+}
+
+func TestStoreFilesArePrivate(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	path := filepath.Join(dir, "meta.json")
+	s := Open(path)
+	if err := s.SetProject("sess", "/tmp/project-x", "secret-project"); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("meta.json mode = %04o, want 0600", fi.Mode().Perm())
+	}
+	di, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if di.Mode().Perm() != 0o700 {
+		t.Fatalf("state dir mode = %04o, want 0700", di.Mode().Perm())
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 1 {
+		t.Fatalf("temp files left behind: %v", entries)
 	}
 }

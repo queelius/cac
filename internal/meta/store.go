@@ -98,7 +98,8 @@ func (s *Store) reloadLocked() error {
 }
 
 func (s *Store) saveLocked() error {
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
+	// Notes, tags and pinned folders describe what the user is working on: keep them private.
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
 		return err
 	}
 	pinned := s.PinnedDirs
@@ -113,11 +114,23 @@ func (s *Store) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+	// A uniquely named temp file (mode 0600) in the same folder, then an atomic rename: two
+	// ntmux processes saving at once no longer write through the same ".tmp" name.
+	f, err := os.CreateTemp(filepath.Dir(s.path), filepath.Base(s.path)+".*.tmp")
+	if err != nil {
 		return err
 	}
+	tmp := f.Name()
+	_, werr := f.Write(raw)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		_ = os.Remove(tmp)
+		return werr
+	}
 	if err := os.Rename(tmp, s.path); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	if fi, err := os.Stat(s.path); err == nil {
