@@ -117,6 +117,7 @@ func (a *App) cmdServe(ctx context.Context, args []string) int {
 	tlsCert := fs.String("tls-cert", a.Cfg.TLSCert, "path to TLS certificate PEM (enables HTTPS)")
 	tlsKey := fs.String("tls-key", a.Cfg.TLSKey, "path to TLS private key PEM (enables HTTPS)")
 	trustProxy := fs.Bool("trust-proxy", a.Cfg.TrustProxy, "trust X-Forwarded-For / X-Forwarded-Proto from reverse proxy")
+	allowOtherUsers := fs.Bool("allow-other-local-users", a.Cfg.AllowOtherLocalUsers, "without a token, also answer other accounts on this machine (default: only your own)")
 	insecureNoAuth := fs.Bool("insecure-no-auth", false, "explicitly allow binding non-loopback without auth (NOT recommended)")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -143,9 +144,21 @@ func (a *App) cmdServe(ctx context.Context, args []string) int {
 	_, _ = a.Client.EnsureTmuxConf()
 
 	srv := server.New(a.Cfg, a.Client)
+	localAccess := ""
+	if a.Cfg.Token == "" && server.IsLoopbackListen(a.Cfg.Listen) {
+		switch {
+		case *allowOtherUsers:
+			localAccess = "NONE. Every account on this machine can use these shells (allow_other_local_users)"
+		case srv.EnableSameUserOnly():
+			localAccess = "no token; only your own account on this machine is answered"
+		default:
+			localAccess = "NONE. This system cannot tell local accounts apart, so every account on this machine can use these shells. Set a token on a shared machine."
+		}
+	}
 	httpSrv := &http.Server{
 		Addr:              a.Cfg.Listen,
 		Handler:           srv.Handler(),
+		ConnContext:       srv.ConnContext,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
@@ -178,6 +191,9 @@ func (a *App) cmdServe(ctx context.Context, args []string) int {
 	}
 	if a.Cfg.Token != "" {
 		fmt.Fprintln(a.Out, "  Auth:       Bearer token + HttpOnly SameSite=Strict cookie + rate limiter")
+	}
+	if localAccess != "" {
+		fmt.Fprintf(a.Out, "  Auth:       %s\n", localAccess)
 	}
 	if a.Cfg.TrustProxy {
 		fmt.Fprintln(a.Out, "  Proxy:      trusting X-Forwarded-For / X-Forwarded-Proto")

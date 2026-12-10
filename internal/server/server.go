@@ -42,6 +42,8 @@ type Server struct {
 	snapSessions []tmux.Session // parsed form of snapPayload, for cheap per-session lookups
 
 	events *eventHub
+
+	sameUserOnly bool // see localpeer.go
 }
 
 const snapshotTTL = 2500 * time.Millisecond
@@ -147,6 +149,8 @@ func (s *Server) Handler() http.Handler {
 	var h http.Handler = s.mux
 	// Cross-site and DNS-rebinding guard (guard.go).
 	h = s.withRequestGuard(h)
+	// Same-account check for token-less loopback servers (localpeer.go).
+	h = s.withLocalPeerCheck(h)
 	return s.withSecurityHeaders(h)
 }
 
