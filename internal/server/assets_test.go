@@ -276,6 +276,7 @@ function makeEl(id = '') {
     querySelectorAll: () => [],
     closest: () => null,
     focus: () => {},
+    select: () => {},
     click: () => el.dispatch('click', { stopPropagation() {}, preventDefault() {} }),
     getBoundingClientRect: () => ({ left: 0, width: 800, height: 600 }),
   };
@@ -288,11 +289,18 @@ function boot({ pathname, search = '', storageInit = {}, fetchImpl }) {
   const store = new Map(Object.entries(storageInit));
   const wsURLs = [];
   const historyCalls = [];
+  const winListeners = {};
+  const pinnedCtxItems = ['open', 'spawn', 'repoint', 'unpin'].map((act) => {
+    const item = makeEl('pctx_' + act);
+    item.dataset.pctx = act;
+    return item;
+  });
+  let xtermKeyHandler = null;
   const loc = { protocol: 'http:', host: '127.0.0.1:7682', pathname, search };
   const doc = {
     getElementById: getEl,
     querySelector: () => makeEl(),
-    querySelectorAll: () => [],
+    querySelectorAll: (sel) => (sel === '#pinnedCtxMenu [data-pctx]' ? pinnedCtxItems : []),
     addEventListener: () => {},
     body: makeEl('body'),
     documentElement: { style: { setProperty: () => {} } },
@@ -326,18 +334,37 @@ function boot({ pathname, search = '', storageInit = {}, fetchImpl }) {
     WebSocket: FakeWS,
     EventSource: FakeES,
     fetch: fetchImpl,
-    confirm: () => true,
-    prompt: () => '',
+    confirm: () => { throw new Error('native confirm() must never be called'); },
+    prompt: () => { throw new Error('native prompt() must never be called'); },
+    alert: () => { throw new Error('native alert() must never be called'); },
     navigator: { clipboard: { writeText: async () => {} } },
     ResizeObserver: class { observe() {} },
+    innerWidth: 1440,
+    innerHeight: 840,
     window: null,
   };
   ctx.window = ctx;
-  ctx.addEventListener = () => {};
+  ctx.addEventListener = (ev, fn) => { (winListeners[ev] ||= []).push(fn); };
+  ctx.dispatchWin = (ev, obj = {}) => Promise.all((winListeners[ev] || []).map((fn) => fn(obj)));
+  ctx.Terminal = class {
+    constructor() { this.cols = 120; this.rows = 36; this.parser = { registerOscHandler: () => {} }; this.options = {}; }
+    open() {}
+    reset() {}
+    focus() {}
+    write() {}
+    loadAddon() {}
+    onData() {}
+    onResize() {}
+    getSelection() { return ''; }
+    attachCustomKeyEventHandler(fn) { xtermKeyHandler = fn; }
+  };
+  // Ensure pane elements have parentElement for xterm drag-drop listener wiring.
+  getEl('terminal0').parentElement = makeEl('paneTerm0');
+  getEl('terminal1').parentElement = makeEl('paneTerm1');
   // Expose internal helpers at the end of the IIFE for direct verification.
-  const instrumented = inlineJS.replace('init();\n})();', 'window.__test = { state, setUIPref, loadPreviewFileList, selectSessionInPane, applySnapshot }; init();\n})();');
+  const instrumented = inlineJS.replace('init();\n})();', 'window.__test = { state, setUIPref, loadPreviewFileList, selectSessionInPane, applySnapshot, parseNtmuxShortcut, visibleSidebarSessions, openPinnedContextMenu, closePopovers, buildPaletteItems }; init();\n})();');
   vm.runInNewContext(instrumented, ctx);
-  return { ctx, els, store, wsURLs, loc, historyCalls };
+  return { ctx, els, store, wsURLs, loc, historyCalls, pinnedCtxItems, getXtermKeyHandler: () => xtermKeyHandler };
 }
 
 const jsonRes = (obj, status = 200) => Promise.resolve({ ok: status >= 200 && status < 300, status, json: async () => obj, text: async () => JSON.stringify(obj) });
@@ -424,6 +451,145 @@ const jsonRes = (obj, status = 200) => Promise.resolve({ ok: status >= 200 && st
   await new Promise((r) => setTimeout(r, 80));
   assert.strictEqual(prefs2.ctx.__test.state.uiPrefs.dashboard, true, 'explicit dashboard override should persist');
   assert.strictEqual(prefs2.ctx.__test.state.uiPrefs.composer, true, 'untouched composer should follow updated server default');
+
+  // 5. UI Polish: zero native alert/confirm/prompt in inline JS, title tooltip present.
+  assert(!/\b(?:window\.)?(?:alert|confirm|prompt)\s*\(/.test(inlineJS), 'inline JS must not call native alert/confirm/prompt');
+  assert(html.includes('id="activeTitle" title="Double-click to rename"'), 'activeTitle must carry Double-click to rename tooltip');
+
+  // 6. UI Polish: Alt+Shift+1..9, Alt+Shift+[/], Alt+Shift+? navigation + xterm passthrough for plain Alt+<key>.
+  const apiCalls = [];
+  const navSessions = [
+    { id: 'alpha', name: 'alpha', host: 'local', status: 'idle', cwd: '/tmp/alpha', project: 'proj-b' },
+    { id: 'beta', name: 'beta', host: 'local', status: 'working', cwd: '/tmp/beta', project: 'proj-a' },
+    { id: 'gamma', name: 'gamma', host: 'local', status: 'idle', cwd: '/tmp/gamma', project: 'proj-b' },
+  ];
+  const navPinned = [
+    { dir: '/tmp/work', label: 'work', host: 'local', exists: true, tags: [], note: '' },
+  ];
+  const navFetch = (url, opts = {}) => {
+    apiCalls.push({ url, method: opts.method || 'GET', body: opts.body || '' });
+    if (url === '/api/sessions' && (!opts.method || opts.method === 'GET')) {
+      return jsonRes({ sessions: navSessions, host_errors: [] });
+    }
+    if (url === '/api/sessions' && opts.method === 'POST') {
+      return jsonRes({ session: { id: 'work-new', name: 'work-new', host: 'local', status: 'idle', cwd: '/tmp/work' } });
+    }
+    if (url === '/api/pinned-dirs' && (!opts.method || opts.method === 'GET')) {
+      return jsonRes({ pinned_dirs: navPinned });
+    }
+    if (url.endsWith('/rename')) {
+      return jsonRes({ session: { id: 'renamed-s', name: 'renamed-s', host: 'local', status: 'idle', cwd: '/tmp/beta' } });
+    }
+    return baseFetch(url, opts);
+  };
+  const nav = boot({ pathname: '/', fetchImpl: navFetch });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.strictEqual(nav.ctx.__test.state.panes[0].sessionId, 'alpha', 'initial session should be alpha');
+
+  // xterm custom key handler: plain Alt+<key> MUST return true (pass to tmux); Alt+Shift chrome MUST return false.
+  const kh = nav.getXtermKeyHandler();
+  assert(typeof kh === 'function', 'xterm custom key event handler should be attached');
+  for (const plainAlt of [
+    { type: 'keydown', altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, key: '1', code: 'Digit1' },
+    { type: 'keydown', altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, key: '[', code: 'BracketLeft' },
+    { type: 'keydown', altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, key: ']', code: 'BracketRight' },
+    { type: 'keydown', altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, key: '/', code: 'Slash' },
+    { type: 'keydown', altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, key: 'm', code: 'KeyM' },
+    { type: 'keydown', altKey: true, shiftKey: false, ctrlKey: false, metaKey: false, key: 'k', code: 'KeyK' },
+  ]) {
+    assert.strictEqual(kh(plainAlt), true, 'plain Alt+' + plainAlt.key + ' must pass untouched to tmux');
+    assert.strictEqual(nav.ctx.__test.parseNtmuxShortcut(plainAlt), null, 'plain Alt+' + plainAlt.key + ' must not trigger chrome shortcut');
+  }
+  for (const chromeCombo of [
+    { type: 'keydown', altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, key: '!', code: 'Digit1' },
+    { type: 'keydown', altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, key: '(', code: 'Digit9' },
+    { type: 'keydown', altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, key: '{', code: 'BracketLeft' },
+    { type: 'keydown', altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, key: '}', code: 'BracketRight' },
+    { type: 'keydown', altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, key: '?', code: 'Slash' },
+    { type: 'keydown', altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, key: 'K', code: 'KeyK' },
+    { type: 'keydown', altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, key: 'C', code: 'KeyC' },
+  ]) {
+    assert.strictEqual(kh(chromeCombo), false, 'Alt+Shift+' + chromeCombo.key + ' must not be swallowed by xterm');
+  }
+
+  // Jump with Alt+Shift+2 (shifted key '@' + Digit2) -> beta; Alt+Shift+9 -> safe no-op.
+  await nav.ctx.dispatchWin('keydown', { altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, key: '@', code: 'Digit2', preventDefault() {} });
+  assert.strictEqual(nav.ctx.__test.state.panes[0].sessionId, 'beta', 'Alt+Shift+2 should jump to beta');
+  await nav.ctx.dispatchWin('keydown', { altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, key: '(', code: 'Digit9', preventDefault() {} });
+  assert.strictEqual(nav.ctx.__test.state.panes[0].sessionId, 'beta', 'out-of-range Alt+Shift+9 should keep current session');
+
+  // Cycle next with Alt+Shift+] -> gamma -> wraps to alpha; prev with Alt+Shift+[ -> wraps to gamma.
+  await nav.ctx.dispatchWin('keydown', { altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, key: '}', code: 'BracketRight', preventDefault() {} });
+  assert.strictEqual(nav.ctx.__test.state.panes[0].sessionId, 'gamma', 'Alt+Shift+] should advance to gamma');
+  await nav.ctx.dispatchWin('keydown', { altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, key: '}', code: 'BracketRight', preventDefault() {} });
+  assert.strictEqual(nav.ctx.__test.state.panes[0].sessionId, 'alpha', 'Alt+Shift+] should wrap to alpha');
+  await nav.ctx.dispatchWin('keydown', { altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, key: '{', code: 'BracketLeft', preventDefault() {} });
+  assert.strictEqual(nav.ctx.__test.state.panes[0].sessionId, 'gamma', 'Alt+Shift+[ should wrap backward to gamma');
+
+  // Project-grouped sidebar order puts proj-a (beta) before proj-b (alpha, gamma).
+  nav.ctx.__test.state.groupBy = 'project';
+  assert.deepStrictEqual(Array.from(nav.ctx.__test.visibleSidebarSessions().map((s) => s.id)), ['beta', 'alpha', 'gamma'], 'project grouping order should match sidebar');
+  await nav.ctx.dispatchWin('keydown', { altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, key: '!', code: 'Digit1', preventDefault() {} });
+  assert.strictEqual(nav.ctx.__test.state.panes[0].sessionId, 'beta', 'Alt+Shift+1 in project mode should select first visible grouped session');
+
+  // 7. UI Polish: Shortcuts modal opened via Alt+Shift+? / Alt+Shift+/ / Settings / Command Palette, dismissed via Escape / close / backdrop.
+  assert.strictEqual(nav.els.shortcutsModal.classList.contains('open'), false);
+  await nav.ctx.dispatchWin('keydown', { altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, key: '?', code: 'Slash', preventDefault() {} });
+  assert.strictEqual(nav.els.shortcutsModal.classList.contains('open'), true, 'Alt+Shift+? should open shortcutsModal');
+  await nav.ctx.dispatchWin('keydown', { key: 'Escape', preventDefault() {} });
+  assert.strictEqual(nav.els.shortcutsModal.classList.contains('open'), false, 'Escape should close shortcutsModal');
+  await nav.ctx.dispatchWin('keydown', { altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, key: '/', code: 'Slash', preventDefault() {} });
+  assert.strictEqual(nav.els.shortcutsModal.classList.contains('open'), true, 'Alt+Shift+/ should open shortcutsModal');
+  await nav.els.btnCloseShortcuts.click();
+  assert.strictEqual(nav.els.shortcutsModal.classList.contains('open'), false, 'close button should close shortcutsModal');
+  await nav.els.btnShortcuts.click();
+  assert.strictEqual(nav.els.shortcutsModal.classList.contains('open'), true, 'Settings Keyboard Shortcuts item should open shortcutsModal');
+  await nav.els.shortcutsModal.dispatch('click', { target: nav.els.shortcutsModal });
+  assert.strictEqual(nav.els.shortcutsModal.classList.contains('open'), false, 'backdrop click should close shortcutsModal');
+  const palShortcuts = nav.ctx.__test.buildPaletteItems('shortcuts').find((it) => it.label.toLowerCase().includes('shortcuts'));
+  assert(palShortcuts, 'Command Palette must include Keyboard Shortcuts entry');
+  palShortcuts.run();
+  assert.strictEqual(nav.els.shortcutsModal.classList.contains('open'), true, 'palette entry should open shortcutsModal');
+  await nav.els.btnCloseShortcuts.click();
+
+  // 8. UI Polish: Double-click #activeTitle opens themed promptDialog and renames active session.
+  const renameP = nav.els.activeTitle.dispatch('dblclick', {});
+  await new Promise((r) => setTimeout(r, 10));
+  assert.strictEqual(nav.els.promptModal.classList.contains('open'), true, 'dblclick on activeTitle should open promptModal');
+  nav.els.promptDialogInput.value = 'renamed-s';
+  await nav.els.promptDialogForm.dispatch('submit', { preventDefault() {} });
+  await renameP;
+  assert(apiCalls.some((c) => c.url === '/api/sessions/beta/rename' && c.method === 'POST'), 'dblclick rename should POST to /rename');
+
+  // 9. UI Polish: Pinned Dir right-click context menu (#pinnedCtxMenu): spawn, repoint, unpin.
+  const [pOpen, pSpawn, pRepoint, pUnpin] = nav.pinnedCtxItems;
+  nav.ctx.__test.openPinnedContextMenu(navPinned[0], 120, 240);
+  assert.strictEqual(nav.els.pinnedCtxMenu.classList.contains('open'), true, 'pinnedCtxMenu should open');
+  assert.strictEqual(nav.els.pctxSpawnItem.disabled, false, 'spawn should be enabled for existing dir');
+  await pSpawn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(nav.els.pinnedCtxMenu.classList.contains('open'), false, 'clicking pinnedCtxMenu action should close menu');
+  assert(apiCalls.some((c) => c.url === '/api/sessions' && c.method === 'POST' && c.body.includes('/tmp/work')), 'Open New Session should POST /api/sessions');
+
+  nav.ctx.__test.openPinnedContextMenu(navPinned[0], 120, 240);
+  const repointP = pRepoint.click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.strictEqual(nav.els.promptModal.classList.contains('open'), true, 'Re-point Path should open promptModal');
+  nav.els.promptDialogInput.value = '/tmp/work-moved';
+  await nav.els.promptDialogForm.dispatch('submit', { preventDefault() {} });
+  await repointP;
+  assert(apiCalls.some((c) => c.url === '/api/pinned-dirs/repoint' && c.method === 'POST' && c.body.includes('/tmp/work-moved')), 'Re-point Path should POST /api/pinned-dirs/repoint');
+
+  nav.ctx.__test.openPinnedContextMenu(navPinned[0], 120, 240);
+  await pUnpin.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert(apiCalls.some((c) => c.url === '/api/pinned-dirs?dir=%2Ftmp%2Fwork&host=local' && c.method === 'DELETE'), 'Unpin should DELETE /api/pinned-dirs');
+
+  // Open/Focus on a pinned dir with a live session focuses that session without creating a new one.
+  const openTarget = { dir: '/tmp/alpha', label: 'alpha', host: 'local', exists: true };
+  nav.ctx.__test.openPinnedContextMenu(openTarget, 120, 240);
+  await pOpen.click();
+  assert.strictEqual(nav.ctx.__test.state.panes[0].sessionId, 'alpha', 'Open / Focus should focus live session for pinned dir');
 
   console.log('ALL_UI_REGRESSIONS_OK');
 })().catch((e) => { console.error(e); process.exit(1); });
