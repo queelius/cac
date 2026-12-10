@@ -62,6 +62,7 @@ type Config struct {
 	TLSKey         string                    `toml:"tls_key" json:"-"`
 	TrustProxy     bool                      `toml:"trust_proxy" json:"-"`
 	AllowedOrigins []string                  `toml:"allowed_origins" json:"-"`
+	AllowedHosts   []string                  `toml:"allowed_hosts" json:"-"`
 	TmuxConf       string                    `toml:"tmux_conf" json:"tmux_conf"`
 	UI             UIConfig                  `toml:"ui" json:"ui"`
 	Presets        map[string]Preset         `toml:"presets" json:"presets"`
@@ -192,6 +193,9 @@ func Load(path string) (*Config, error) {
 		if len(fileCfg.AllowedOrigins) > 0 {
 			cfg.AllowedOrigins = fileCfg.AllowedOrigins
 		}
+		if len(fileCfg.AllowedHosts) > 0 {
+			cfg.AllowedHosts = fileCfg.AllowedHosts
+		}
 		if fileCfg.TmuxConf != "" {
 			cfg.TmuxConf = expandHome(fileCfg.TmuxConf)
 		}
@@ -302,6 +306,10 @@ func SampleTOML() string {
 socket = "default"
 listen = "127.0.0.1:7682"
 # token = "optional-secret-for-http-api"
+# Without a token, requests are only accepted when the browser addresses the
+# server by IP address or "localhost" (this blocks DNS rebinding). List any
+# other host name you use to reach it, for example a LAN name:
+# allowed_hosts = ["devbox.lan"]
 
 [presets.shell]
 cmd = []
