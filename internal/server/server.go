@@ -122,7 +122,10 @@ func (s *Server) snapshotSession(ctx context.Context, ref tmux.SessionRef) (tmux
 
 func New(cfg *config.Config, client *tmux.Client) *Server {
 	key := make([]byte, 32)
-	_, _ = rand.Read(key)
+	if _, err := rand.Read(key); err != nil {
+		// An all-zero cookie key would make session cookies forgeable.
+		panic("ntmux: crypto/rand failed: " + err.Error())
+	}
 	assets, err := loadAssets(webFS)
 	if err != nil {
 		// webFS is embedded at build time, so this only fails on a broken build.
@@ -207,21 +210,8 @@ func (s *Server) routes() {
 
 func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.Cfg.Token != "" {
-			ip := s.clientIP(r)
-			now := time.Now()
-			if blocked, retry := s.limiter.isBlocked(ip, now); blocked {
-				w.Header().Set("Retry-After", fmt.Sprintf("%d", int(retry.Seconds())))
-				writeJSONError(w, http.StatusTooManyRequests, "too many failed auth attempts; try again later")
-				return
-			}
-			if !s.isAuthenticated(r) {
-				if r.Header.Get("Authorization") != "" {
-					s.limiter.recordFail(ip, now)
-				}
-				writeJSONError(w, http.StatusUnauthorized, "unauthorized: login or provide Authorization: Bearer <token>")
-				return
-			}
+		if s.Cfg.Token != "" && !s.authenticate(w, r) {
+			return
 		}
 		// Cap non-upload request bodies to 1MB to prevent memory exhaustion.
 		if r.Body != nil && r.URL.Path != "/api/upload" {
