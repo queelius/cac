@@ -5,11 +5,13 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"embed"
+	"encoding/base64"
 	"encoding/hex"
 	"io/fs"
 	"mime"
 	"net/http"
 	"path"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,9 +37,10 @@ type staticAsset struct {
 
 // assetSet is built once at startup from webFS.
 type assetSet struct {
-	version string                  // short content hash across all static assets
-	index   *staticAsset            // the HTML shell (revalidated on every load)
-	static  map[string]*staticAsset // keyed by path relative to web/, e.g. "vendor/xterm.js"
+	version  string                  // short content hash across all static assets
+	indexCSP string                  // Content-Security-Policy for the HTML shell (see buildIndexCSP)
+	index    *staticAsset            // the HTML shell (revalidated on every load)
+	static   map[string]*staticAsset // keyed by path relative to web/, e.g. "vendor/xterm.js"
 }
 
 func newStaticAsset(name string, body []byte) *staticAsset {
@@ -99,7 +102,65 @@ func loadAssets(fsys fs.FS) (*assetSet, error) {
 	}
 	index = bytes.ReplaceAll(index, []byte(assetVersionToken), []byte(set.version))
 	set.index = newStaticAsset("index.html", index)
+	set.indexCSP = buildIndexCSP(index)
 	return set, nil
+}
+
+// inlineScriptRe matches <script> elements without a src attribute, i.e. inline code.
+var inlineScriptRe = regexp.MustCompile(`(?s)<script>(.*?)</script>`)
+
+// buildIndexCSP returns the Content-Security-Policy for the Web UI shell.
+//
+// The UI renders text that comes out of terminals (pane output, Markdown files, compiler logs).
+// The renderer escapes it, but a policy is the second line of defence: if markup ever slips
+// through, the browser still refuses to run it.
+//
+//   - script-src: our own files plus the exact inline script(s) of this build, by hash. No
+//     'unsafe-inline', so injected <script>, onerror= and javascript: URLs do not run.
+//   - style-src keeps 'unsafe-inline': the UI, xterm.js and KaTeX set style attributes.
+//   - object-src 'none', base-uri 'none', form-action 'self': close the usual side doors.
+//   - frame-ancestors 'self': only ntmux may frame ntmux (the PDF preview is same-origin).
+//
+// The connect-src part is added per request (see indexCSPFor) because it names the host.
+func buildIndexCSP(index []byte) string {
+	scriptSrc := "script-src 'self'"
+	for _, m := range inlineScriptRe.FindAllSubmatch(index, -1) {
+		sum := sha256.Sum256(m[1])
+		scriptSrc += " 'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+	}
+	return strings.Join([]string{
+		"default-src 'self'",
+		scriptSrc,
+		"style-src 'self' 'unsafe-inline'",
+		"img-src 'self' data: blob:",
+		"font-src 'self' data:",
+		"frame-src 'self' blob:",
+		"worker-src 'self' blob:",
+		"manifest-src 'self'",
+		"object-src 'none'",
+		"base-uri 'none'",
+		"form-action 'self'",
+		"frame-ancestors 'self'",
+	}, "; ")
+}
+
+// cspHostRe is what a Host header may look like before it is echoed into a response header.
+var cspHostRe = regexp.MustCompile(`^[A-Za-z0-9.\-_\[\]:]{1,255}$`)
+
+// indexCSPFor adds connect-src: fetch/EventSource to ourselves, and the terminal WebSocket.
+// 'self' covers ws:// and wss:// to the same host in current browsers; older Safari needs the
+// explicit entries.
+func (s *Server) indexCSPFor(r *http.Request) string {
+	connect := "connect-src 'self'"
+	if cspHostRe.MatchString(r.Host) {
+		connect += " ws://" + r.Host + " wss://" + r.Host
+	}
+	return s.assets.indexCSP + "; " + connect
+}
+
+func (s *Server) serveIndex(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Security-Policy", s.indexCSPFor(r))
+	s.assets.index.serve(w, r, cacheRevalidate)
 }
 
 // acceptsGzip reports whether the Accept-Encoding header allows gzip (RFC 9110 §12.5.3).
@@ -176,12 +237,12 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	s.assets.index.serve(w, r, cacheRevalidate)
+	s.serveIndex(w, r)
 }
 
 // handleSPA serves the Web UI shell for client-routed view URLs (/s/{id}, /split, /grid, /dashboard).
 func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
-	s.assets.index.serve(w, r, cacheRevalidate)
+	s.serveIndex(w, r)
 }
 
 // handleStatic serves /static/{version}/{path...}. A matching version is cached forever;
