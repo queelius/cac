@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -179,19 +178,7 @@ func (s *Server) checkWSOrigin(r *http.Request) bool {
 		// Non-browser WebSocket clients (Go/Python/curl) do not send Origin.
 		return true
 	}
-	u, err := url.Parse(origin)
-	if err != nil || u.Host == "" {
-		return false
-	}
-	if strings.EqualFold(u.Host, r.Host) {
-		return true
-	}
-	for _, allowed := range s.Cfg.AllowedOrigins {
-		if strings.EqualFold(strings.TrimSpace(allowed), origin) {
-			return true
-		}
-	}
-	return false
+	return s.originAllowed(r, origin)
 }
 
 // withSecurityHeaders wraps all responses with defensive HTTP headers.
@@ -201,6 +188,8 @@ func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "SAMEORIGIN")
 		h.Set("Referrer-Policy", "no-referrer")
+		// Other origins may not embed or read these responses (images, PDFs, JSON).
+		h.Set("Cross-Origin-Resource-Policy", "same-origin")
 		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 		if s.isHTTPS(r) {
 			h.Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")

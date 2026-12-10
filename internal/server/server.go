@@ -141,8 +141,13 @@ func New(cfg *config.Config, client *tmux.Client) *Server {
 	return s
 }
 
+// Handler returns the root handler: the routes wrapped in the request filters.
+// A filter added later in this list runs earlier on a request.
 func (s *Server) Handler() http.Handler {
-	return s.withSecurityHeaders(s.mux)
+	var h http.Handler = s.mux
+	// Cross-site and DNS-rebinding guard (guard.go).
+	h = s.withRequestGuard(h)
+	return s.withSecurityHeaders(h)
 }
 
 func (s *Server) routes() {
@@ -1298,6 +1303,8 @@ as a lightweight Web UI and a clean JSON/SSE/WebSocket HTTP API.
 - "exited"  : process exited (output preserved via remain-on-exit)
 
 ## Endpoints (JSON)
+Send request bodies as JSON with the header "Content-Type: application/json" (uploads excepted).
+
 GET    %s/api/health
        -> {ok, version, socket, hosts, auth_required}
 
