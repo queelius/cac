@@ -97,8 +97,8 @@ func TestWebSocketRefusesOversizedMessages(t *testing.T) {
 	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"resize","cols":60000,"rows":60000}`)); err != nil {
 		t.Fatal(err)
 	}
-	// One message over the cap ends the connection with "message too big".
-	if err := conn.WriteMessage(websocket.BinaryMessage, bytes.Repeat([]byte{'#'}, wsMaxMessage+1)); err != nil {
+	// One message over the 1 MiB cap ends the connection with "message too big".
+	if err := conn.WriteMessage(websocket.BinaryMessage, bytes.Repeat([]byte{'#'}, 1<<20+1)); err != nil {
 		t.Fatal(err)
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))

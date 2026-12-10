@@ -51,7 +51,7 @@ func (s *Server) handleWSAttach(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
-	conn.SetReadLimit(wsMaxMessage)
+	conn.SetReadLimit(1 << 20) // 1 MiB cap per WebSocket message
 	_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
 	conn.SetPongHandler(func(string) error {
 		return conn.SetReadDeadline(time.Now().Add(wsPongWait))
@@ -132,10 +132,17 @@ func (s *Server) handleWSAttach(w http.ResponseWriter, r *http.Request) {
 				if n > 0 {
 					cp := make([]byte, n)
 					copy(cp, buf[:n])
-					chunks <- readChunk{data: cp}
+					select {
+					case chunks <- readChunk{data: cp}:
+					case <-doneCh:
+						return
+					}
 				}
 				if err != nil {
-					chunks <- readChunk{err: err}
+					select {
+					case chunks <- readChunk{err: err}:
+					case <-doneCh:
+					}
 					return
 				}
 			}

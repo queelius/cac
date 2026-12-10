@@ -76,7 +76,7 @@ func (r *ExecRunner) buildExec(ctx context.Context, host string, tmuxArgs ...str
 		"-o", "ConnectTimeout=5",
 	}
 	sshArgs = append(sshArgs, hc.SSHArgs...)
-	sshArgs = append(sshArgs, hc.SSHTarget, remoteCmd)
+	sshArgs = append(sshArgs, "--", hc.SSHTarget, remoteCmd)
 	return exec.CommandContext(ctx, "ssh", sshArgs...)
 }
 
@@ -115,7 +115,7 @@ func (r *ExecRunner) AttachCommand(host, sessionName string, switchIfInside bool
 		"-o", "ControlPersist=300",
 	}
 	sshArgs = append(sshArgs, hc.SSHArgs...)
-	sshArgs = append(sshArgs, hc.SSHTarget, remoteCmd)
+	sshArgs = append(sshArgs, "--", hc.SSHTarget, remoteCmd)
 	return exec.Command("ssh", sshArgs...), false
 }
 

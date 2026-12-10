@@ -10,9 +10,6 @@ import (
 // Limits that keep one client, or one bug in a client, from exhausting the machine. They are
 // deliberately generous: ordinary use never comes near them.
 const (
-	// wsMaxMessage caps one WebSocket message (keystrokes, a paste, or a resize). Without a
-	// cap the WebSocket library buffers a whole frame of any size before handing it over.
-	wsMaxMessage = 1 << 20
 	// wsPingEvery and wsPongWait detect browsers that vanished without closing the socket, so
 	// the attached tmux client and its PTY are released.
 	wsPingEvery = 30 * time.Second
