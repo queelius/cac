@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/queelius/ntmux/internal/config"
+	"github.com/queelius/ntmux/internal/fsutil"
 	"github.com/queelius/ntmux/internal/meta"
 	"github.com/queelius/ntmux/internal/themes"
 	"github.com/queelius/ntmux/internal/tmux"
@@ -929,12 +931,44 @@ func (s *Server) handleKillPane(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// uploadTypes maps the content types an upload may have, as detected from the bytes themselves,
+// to the file extension it is saved with. SVG is left out on purpose: it is markup, not pixels.
+var uploadTypes = map[string]string{
+	"image/png":  ".png",
+	"image/jpeg": ".jpg",
+	"image/gif":  ".gif",
+	"image/webp": ".webp",
+}
+
+// uploadMaxAge is how long a pasted or dropped image is kept before the next upload removes it.
+const uploadMaxAge = 24 * time.Hour
+
+func uploadDir() string {
+	return filepath.Join(os.TempDir(), fmt.Sprintf("ntmux-uploads-%d", os.Getuid()))
+}
+
+// pruneUploads deletes uploads older than uploadMaxAge so pasted screenshots do not pile up.
+func pruneUploads(dir string, now time.Time) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), "img-") {
+			continue
+		}
+		if fi, err := e.Info(); err == nil && now.Sub(fi.ModTime()) > uploadMaxAge {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
-	// Accept raw image body or multipart upload (up to 20MB), save into /tmp/cac-uploads/
+	// Accept a raw image body or a multipart upload (up to 20MB) and save it in a private
+	// per-user folder under the temp directory.
 	r.Body = http.MaxBytesReader(w, r.Body, 20<<20)
 	var (
 		data []byte
-		ext  = ".png"
 		err  error
 	)
 	ct := r.Header.Get("Content-Type")
@@ -943,54 +977,70 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "invalid multipart upload: "+err.Error())
 			return
 		}
-		f, hdr, err := r.FormFile("file")
+		if r.MultipartForm != nil {
+			defer func() { _ = r.MultipartForm.RemoveAll() }()
+		}
+		f, _, err := r.FormFile("file")
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, "missing 'file' form field")
 			return
 		}
 		defer f.Close()
-		if e := strings.ToLower(filepath.Ext(hdr.Filename)); isAllowedImageExt(e) {
-			ext = e
-		}
 		data, err = io.ReadAll(f)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, "read upload: "+err.Error())
 			return
 		}
 	} else {
-		switch {
-		case strings.Contains(ct, "jpeg"), strings.Contains(ct, "jpg"):
-			ext = ".jpg"
-		case strings.Contains(ct, "webp"):
-			ext = ".webp"
-		case strings.Contains(ct, "gif"):
-			ext = ".gif"
-		case strings.Contains(ct, "svg"):
-			ext = ".svg"
-		}
 		data, err = io.ReadAll(r.Body)
-		if err != nil || len(data) == 0 {
-			writeJSONError(w, http.StatusBadRequest, "empty upload body")
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "read upload: "+err.Error())
 			return
 		}
 	}
+	if len(data) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "empty upload body")
+		return
+	}
+	// Trust the bytes, not the file name or the Content-Type header the client chose.
+	ext, ok := uploadTypes[http.DetectContentType(data)]
+	if !ok {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "upload must be a PNG, JPEG, GIF or WebP image")
+		return
+	}
 
-	dir := filepath.Join(os.TempDir(), fmt.Sprintf("ntmux-uploads-%d", os.Getuid()))
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	dir := uploadDir()
+	if err := fsutil.PrivateDir(dir); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "upload folder is not safe to use: "+err.Error())
+		return
+	}
+	now := time.Now()
+	pruneUploads(dir, now)
+
+	rb := make([]byte, 8)
+	if _, err := rand.Read(rb); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	rb := make([]byte, 4)
-	_, _ = rand.Read(rb)
-	filename := fmt.Sprintf("img-%s-%s%s", time.Now().Format("20060102-150405"), hex.EncodeToString(rb), ext)
+	filename := fmt.Sprintf("img-%s-%s%s", now.Format("20060102-150405"), hex.EncodeToString(rb), ext)
 	fullPath := filepath.Join(dir, filename)
-	if err := os.WriteFile(fullPath, data, 0o600); err != nil {
+	f, err := os.OpenFile(fullPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_, werr := f.Write(data)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		_ = os.Remove(fullPath)
+		writeJSONError(w, http.StatusInternalServerError, werr.Error())
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"path": fullPath,
-		"url":  "/api/file?path=" + fullPath,
+		"url":  "/api/file?path=" + url.QueryEscape(fullPath),
 		"size": len(data),
 	})
 }
