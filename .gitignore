@@ -3,3 +3,9 @@
 *.test
 *.out
 coverage.txt
+examples/*.aux
+examples/*.log
+examples/*.fls
+examples/*.fdb_latexmk
+examples/*.pdf
+examples/*.synctex.gz

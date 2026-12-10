@@ -1,0 +1,34 @@
+\documentclass[11pt]{article}
+\usepackage{amsmath,amssymb}
+\usepackage[margin=1in]{geometry}
+
+\title{ntmux Workspace Preview: LaTeX Example}
+\author{ntmux examples}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section{Overview}
+Hello
+
+This short document exercises the \texttt{ntmux} Preview drawer for \texttt{.tex} and compiled \texttt{.pdf} files. Compile it inside a \texttt{tmux} session with:
+\begin{verbatim}
+cd examples && pdflatex paper.tex
+\end{verbatim}
+Once \texttt{paper.pdf} is generated, the Preview drawer shows an \emph{Open compiled paper.pdf} button and auto-reloads on every recompile.
+
+\section{Sample Equations}
+The log-likelihood of $n$ i.i.d.\ exponential observations $x_1, \dots, x_n > 0$ with rate $\lambda > 0$ is
+\begin{equation}
+  \ell(\lambda) = n \log \lambda - \lambda \sum_{i=1}^{n} x_i,
+\end{equation}
+maximized at $\hat{\lambda} = n / \sum_{i=1}^{n} x_i$.
+
+By Jensen's inequality, the evidence lower bound (ELBO) satisfies
+\begin{align}
+  \log p(x) &= \log \int q(z) \frac{p(x, z)}{q(z)} \, dz \nonumber \\
+            &\ge \mathbb{E}_{q(z)} \!\left[\log p(x, z) - \log q(z)\right].
+\end{align}
+
+\end{document}

@@ -188,6 +188,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/upload", s.withAuth(s.handleUpload))
 	s.mux.HandleFunc("GET /api/files", s.withAuth(s.handleListFiles))
 	s.mux.HandleFunc("GET /api/file", s.withAuth(s.handleServeImageFile))
+	s.mux.HandleFunc("POST /api/compile", s.withAuth(s.handleCompile))
 
 	// Persistent pinned directories (always visible even when 0 tmux sessions are running)
 	s.mux.HandleFunc("GET /api/pinned-dirs", s.withAuth(s.handleListPinnedDirs))
@@ -1025,7 +1026,7 @@ func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
 			return nil
 		}
 		ext := strings.ToLower(filepath.Ext(d.Name()))
-		if !isAllowedPreviewExt(ext) {
+		if !s.isAllowedPreviewExt(ext) {
 			return nil
 		}
 		fi, err := d.Info()
@@ -1055,7 +1056,11 @@ func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
 	if files == nil {
 		files = []workspaceFile{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"dir": resolved, "files": files})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"dir":       resolved,
+		"files":     files,
+		"compilers": s.compilerMetaMap(),
+	})
 }
 
 func (s *Server) handleServeImageFile(w http.ResponseWriter, r *http.Request) {
@@ -1066,7 +1071,7 @@ func (s *Server) handleServeImageFile(w http.ResponseWriter, r *http.Request) {
 	}
 	clean := filepath.Clean(p)
 	ext := strings.ToLower(filepath.Ext(clean))
-	if !isAllowedPreviewExt(ext) {
+	if !s.isAllowedPreviewExt(ext) {
 		writeJSONError(w, http.StatusForbidden, "unsupported preview file extension")
 		return
 	}
@@ -1121,6 +1126,23 @@ func isAllowedImageExt(ext string) bool {
 	default:
 		return false
 	}
+}
+
+func (s *Server) isAllowedPreviewExt(ext string) bool {
+	if isAllowedPreviewExt(ext) {
+		return true
+	}
+	if s != nil && s.Cfg != nil {
+		if _, ok := s.Cfg.CompilerFor(ext); ok {
+			return true
+		}
+		for _, cc := range s.Cfg.Compilers {
+			if len(cc.Cmd) > 0 && cc.OutputExt != "" && strings.EqualFold(cc.OutputExt, ext) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isAllowedPreviewExt(ext string) bool {

@@ -62,6 +62,7 @@ Makefile service controls: `make start`, `make stop`, `make restart`, `make stat
 | `DELETE /api/sessions/{id}/panes/{pane}` | Close pane (`%N`) |
 | `POST /api/sessions/{id}/pin` / `note` / `tags` / `project` / `rename` | Session organization & lifecycle |
 | `POST /api/upload` & `GET /api/file?path=...` | Image paste upload & inline image serving |
+| `POST /api/compile` | Compile a workspace file via `[compilers.<ext>]` in `config.toml` (defaults: `.tex`, `.typ`, `.dot`) |
 | `GET /api/events` | Server-Sent Events stream of live session snapshots |
 | `WS /ws/sessions/{id}?cols=120&rows=36` | Raw PTY WebSocket attached to tmux |
 

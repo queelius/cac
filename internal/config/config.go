@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/BurntSushi/toml"
 )
@@ -25,18 +26,28 @@ type HostConfig struct {
 	SSHArgs    []string `toml:"ssh_args" json:"ssh_args,omitempty"`
 }
 
+// CompilerConfig defines how a source file extension (e.g. "tex", "typ", "dot") is compiled
+// into a previewable output (e.g. ".pdf", ".svg") or checked via stdout/stderr.
+// Supported placeholders in Cmd args: {file}, {path}, {stem}, {dir}, {output}.
+type CompilerConfig struct {
+	Cmd        []string `toml:"cmd" json:"cmd"`
+	OutputExt  string   `toml:"output_ext" json:"output_ext,omitempty"`
+	TimeoutSec int      `toml:"timeout_sec" json:"timeout_sec,omitempty"`
+}
+
 // Config holds the runtime configuration for ntmux.
 type Config struct {
-	Socket         string                `toml:"socket" json:"socket"`
-	Listen         string                `toml:"listen" json:"listen"`
-	Token          string                `toml:"token" json:"-"`
-	TLSCert        string                `toml:"tls_cert" json:"-"`
-	TLSKey         string                `toml:"tls_key" json:"-"`
-	TrustProxy     bool                  `toml:"trust_proxy" json:"-"`
-	AllowedOrigins []string              `toml:"allowed_origins" json:"-"`
-	TmuxConf       string                `toml:"tmux_conf" json:"tmux_conf"`
-	Presets        map[string]Preset     `toml:"presets" json:"presets"`
-	Hosts          map[string]HostConfig `toml:"hosts" json:"hosts"`
+	Socket         string                    `toml:"socket" json:"socket"`
+	Listen         string                    `toml:"listen" json:"listen"`
+	Token          string                    `toml:"token" json:"-"`
+	TLSCert        string                    `toml:"tls_cert" json:"-"`
+	TLSKey         string                    `toml:"tls_key" json:"-"`
+	TrustProxy     bool                      `toml:"trust_proxy" json:"-"`
+	AllowedOrigins []string                  `toml:"allowed_origins" json:"-"`
+	TmuxConf       string                    `toml:"tmux_conf" json:"tmux_conf"`
+	Presets        map[string]Preset         `toml:"presets" json:"presets"`
+	Hosts          map[string]HostConfig     `toml:"hosts" json:"hosts"`
+	Compilers      map[string]CompilerConfig `toml:"compilers" json:"compilers"`
 }
 
 // DefaultConfigDir returns ~/.config/ntmux (respecting XDG_CONFIG_HOME).
@@ -82,7 +93,41 @@ func Default() *Config {
 			},
 		},
 		Hosts: map[string]HostConfig{},
+		Compilers: map[string]CompilerConfig{
+			"tex": {
+				Cmd:        []string{"latexmk", "-pdf", "-interaction=nonstopmode", "-halt-on-error", "-no-shell-escape", "{file}"},
+				OutputExt:  ".pdf",
+				TimeoutSec: 30,
+			},
+			"typ": {
+				Cmd:        []string{"typst", "compile", "{file}", "{output}"},
+				OutputExt:  ".pdf",
+				TimeoutSec: 30,
+			},
+			"dot": {
+				Cmd:        []string{"dot", "-Tsvg", "{file}", "-o", "{output}"},
+				OutputExt:  ".svg",
+				TimeoutSec: 15,
+			},
+		},
 	}
+}
+
+// NormalizeCompilerExt normalizes an extension key (e.g. ".TEX" or "tex" -> "tex").
+func NormalizeCompilerExt(ext string) string {
+	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(ext)), ".")
+}
+
+// CompilerFor looks up a configured compiler for a file extension (with or without leading dot).
+func (c *Config) CompilerFor(ext string) (CompilerConfig, bool) {
+	if c == nil || c.Compilers == nil {
+		return CompilerConfig{}, false
+	}
+	cc, ok := c.Compilers[NormalizeCompilerExt(ext)]
+	if !ok || len(cc.Cmd) == 0 {
+		return CompilerConfig{}, false
+	}
+	return cc, true
 }
 
 // Load reads config from path (or DefaultConfigPath if empty), merging defaults and env vars.
@@ -133,6 +178,17 @@ func Load(path string) (*Config, error) {
 				v.SSHTarget = k
 			}
 			cfg.Hosts[k] = v
+		}
+		for k, v := range fileCfg.Compilers {
+			key := NormalizeCompilerExt(k)
+			if len(v.Cmd) == 0 {
+				delete(cfg.Compilers, key)
+				continue
+			}
+			if v.OutputExt != "" && !strings.HasPrefix(v.OutputExt, ".") {
+				v.OutputExt = "." + strings.ToLower(v.OutputExt)
+			}
+			cfg.Compilers[key] = v
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("read %s: %w", path, err)

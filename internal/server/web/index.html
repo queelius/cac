@@ -767,9 +767,17 @@
     readerOpen: false,
     readerTimer: null,
     previewFiles: [],
+    previewCompilers: {},
     previewPath: '',
     previewMtime: 0,
     previewCwd: '',
+    autoCompile: localStorage.getItem('ntmux_auto_compile') === '1',
+    compileViewMode: 'output',
+    compiling: false,
+    lastCompiledMtime: {},
+    lastCompiler: '',
+    compileLog: '',
+    compileError: '',
     authRequired: false,
     presets: {},
     hosts: ['local'],
@@ -1628,6 +1636,7 @@
     try {
       const res = await api(`/api/files?dir=${encodeURIComponent(s.cwd)}`);
       state.previewFiles = res.files || [];
+      if (res.compilers) state.previewCompilers = res.compilers;
     } catch {
       state.previewFiles = [];
     }
@@ -1635,8 +1644,9 @@
     const badge = (ext) => {
       if (ext === '.pdf') return '[PDF] ';
       if (ext === '.md' || ext === '.markdown') return '[MD] ';
-      if (ext === '.tex') return '[TEX] ';
-      return '[IMG] ';
+      if (state.previewCompilers[ext]) return `[${ext.slice(1).toUpperCase()}] `;
+      if (['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg'].includes(ext)) return '[IMG] ';
+      return `[${(ext.slice(1) || 'TXT').toUpperCase()}] `;
     };
     const opts = state.previewFiles.map((f) =>
       `<option value="${escHTML(f.path)}">${escHTML(badge(f.ext) + f.rel)}</option>`
@@ -1654,6 +1664,45 @@
       state.previewMtime = 0;
     }
     sel.value = state.previewPath;
+  }
+
+  async function compilePreviewFile(srcPath, mtime) {
+    if (state.compiling) return;
+    state.compiling = true;
+    state.lastCompiledMtime[srcPath] = mtime;
+    const btn = $('btnCompileFile');
+    if (btn) { btn.disabled = true; btn.textContent = 'Compiling…'; }
+    try {
+      const res = await fetch('/api/compile', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: srcPath }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        state.compileError = (data.error || `HTTP ${res.status}`) + (data.log ? '\n\n' + data.log : '');
+        state.compileLog = '';
+        state.lastCompiler = data.compiler || '';
+      } else {
+        state.compileError = '';
+        state.compileLog = data.log || '';
+        state.lastCompiler = data.compiler || '';
+        if (data.output_path) {
+          state.compileViewMode = 'output';
+          const outPath = data.output_path;
+          const outExt = data.output_ext || ('.' + outPath.split('.').pop().toLowerCase());
+          const existing = state.previewFiles.find((f) => f.path === outPath);
+          if (existing) existing.mtime = data.mtime || Math.floor(Date.now() / 1000);
+          else state.previewFiles.unshift({ path: outPath, rel: outPath.split('/').pop(), ext: outExt, mtime: data.mtime || Math.floor(Date.now() / 1000) });
+        }
+      }
+    } catch (err) {
+      state.compileError = err.message;
+    } finally {
+      state.compiling = false;
+      refreshReader(true);
+    }
   }
 
   async function refreshReader(force = false) {
@@ -1709,17 +1758,69 @@
       const res = await fetch(fileURL, { credentials: 'same-origin' });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const txt = await res.text();
+      const compilerCfg = state.previewCompilers[ext];
       if (ext === '.md' || ext === '.markdown') {
         body.innerHTML = await renderReaderMarkup(txt);
-      } else if (ext === '.tex') {
-        const pdfSibling = target.replace(/\.tex$/i, '.pdf');
-        const hasPDF = state.previewFiles.some((f) => f.path === pdfSibling);
-        const bar = hasPDF
-          ? `<div style="margin-bottom:10px;"><button id="btnOpenSiblingPDF" class="primary">Open compiled ${escHTML(pdfSibling.split('/').pop())}</button></div>`
-          : `<div style="margin-bottom:10px;color:var(--muted);font-size:12px;">Compile in tmux (e.g. <code>pdflatex</code> / <code>latexmk -pdf</code>) and the PDF will appear here automatically.</div>`;
-        body.innerHTML = bar + `<pre>${escHTML(txt)}</pre>`;
-        const btn = $('btnOpenSiblingPDF');
-        if (btn) btn.addEventListener('click', () => { state.previewPath = pdfSibling; $('previewFileSelect').value = pdfSibling; refreshReader(true); });
+      } else if (compilerCfg) {
+        const outExt = compilerCfg.output_ext || '';
+        const outPath = outExt ? (target.slice(0, -ext.length) + outExt) : '';
+        const outMeta = outPath ? state.previewFiles.find((f) => f.path === outPath) : null;
+        const hasOutput = !!outMeta;
+        const stale = outPath ? (!outMeta || mtime > outMeta.mtime) : (state.lastCompiledMtime[target] !== mtime);
+
+        if (state.autoCompile && stale && !state.compiling && state.lastCompiledMtime[target] !== mtime) {
+          compilePreviewFile(target, mtime);
+        }
+
+        const showOut = hasOutput && state.compileViewMode === 'output';
+        const outURL = outPath ? `/api/file?path=${encodeURIComponent(outPath)}&v=${outMeta ? outMeta.mtime : mtime}` : '';
+        if (showOut && outURL) pop.href = outURL;
+
+        body.classList.add('pdf-mode');
+        const errHTML = state.compileError
+          ? `<pre style="margin:0;padding:8px 10px;background:rgba(248,81,73,.12);color:var(--exited);border-bottom:1px solid var(--border);max-height:160px;overflow:auto;font-size:11px;flex-shrink:0;">${escHTML(state.compileError)}</pre>`
+          : (!outPath && state.compileLog
+            ? `<pre style="margin:0;padding:8px 10px;background:var(--bg);color:var(--text);border-bottom:1px solid var(--border);max-height:160px;overflow:auto;font-size:11px;flex-shrink:0;">${escHTML(state.compileLog)}</pre>`
+            : '');
+        const outLabel = outExt ? outExt.slice(1).toUpperCase() : 'Output';
+        const statusText = state.compiling
+          ? 'Compiling…'
+          : (state.compileError ? 'Compile failed' : (hasOutput ? `${state.lastCompiler || outLabel} · ready` : (state.lastCompiler ? `${state.lastCompiler} · ok` : 'Not compiled yet')));
+        const toolbar = `
+          <div style="display:flex;align-items:center;gap:6px;padding:6px 10px;border-bottom:1px solid var(--border);background:var(--bg-panel);flex-shrink:0;flex-wrap:wrap;">
+            <button id="btnCompileFile" class="primary" ${state.compiling ? 'disabled' : ''}>${state.compiling ? 'Compiling…' : `Compile${outExt ? ' ' + outLabel : ''}`}</button>
+            <label style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:4px;cursor:pointer;">
+              <input type="checkbox" id="cbAutoCompile" ${state.autoCompile ? 'checked' : ''} /> Auto-compile
+            </label>
+            ${hasOutput ? `<button id="btnCompileModeOut" class="${showOut ? 'active-tab' : ''}">${escHTML(outLabel)}</button><button id="btnCompileModeSrc" class="${!showOut ? 'active-tab' : ''}">Source</button>` : ''}
+            <span style="margin-left:auto;font-size:11px;color:var(--muted);font-family:var(--mono);">${escHTML(statusText)}</span>
+          </div>`;
+
+        let content = `<pre style="flex:1;min-height:0;overflow:auto;margin:0;padding:12px;">${escHTML(txt)}</pre>`;
+        if (showOut) {
+          if (outExt === '.pdf') {
+            content = `<iframe class="reader-pdf-frame" style="flex:1;min-height:0;" src="${escHTML(outURL)}#view=FitH"></iframe>`;
+          } else if (['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg'].includes(outExt)) {
+            content = `<div style="flex:1;min-height:0;overflow:auto;padding:12px;text-align:center;"><img class="cac-inline-img" style="margin:0 auto;" src="${escHTML(outURL)}" onclick="window.open(this.src,'_blank')" /></div>`;
+          } else {
+            const oRes = await fetch(outURL, { credentials: 'same-origin' });
+            const oTxt = oRes.ok ? await oRes.text() : '';
+            const rendered = (outExt === '.md' || outExt === '.markdown') ? await renderReaderMarkup(oTxt) : `<pre>${escHTML(oTxt)}</pre>`;
+            content = `<div style="flex:1;min-height:0;overflow:auto;padding:12px;">${rendered}</div>`;
+          }
+        }
+        body.innerHTML = `<div style="display:flex;flex-direction:column;height:100%;min-height:0;">${toolbar}${errHTML}${content}</div>`;
+
+        $('btnCompileFile').addEventListener('click', () => { state.compileError = ''; compilePreviewFile(target, mtime); });
+        $('cbAutoCompile').addEventListener('change', (e) => {
+          state.autoCompile = e.target.checked;
+          localStorage.setItem('ntmux_auto_compile', state.autoCompile ? '1' : '0');
+          if (state.autoCompile && stale) compilePreviewFile(target, mtime);
+        });
+        const btnOut = $('btnCompileModeOut');
+        const btnSrc = $('btnCompileModeSrc');
+        if (btnOut) btnOut.addEventListener('click', () => { state.compileViewMode = 'output'; refreshReader(true); });
+        if (btnSrc) btnSrc.addEventListener('click', () => { state.compileViewMode = 'source'; refreshReader(true); });
       } else {
         body.innerHTML = `<pre>${escHTML(txt)}</pre>`;
       }
