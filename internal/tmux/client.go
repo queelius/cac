@@ -743,7 +743,7 @@ func (c *Client) SelectWindow(ctx context.Context, ref SessionRef, winIndex int)
 func (c *Client) RenameWindow(ctx context.Context, ref SessionRef, winIndex int, newName string) error {
 	ref = ref.Normalized()
 	target := fmt.Sprintf("%s:%d", ref.Name, winIndex)
-	if _, stderr, err := c.Runner.Run(ctx, ref.Host, nil, "rename-window", "-t", target, strings.TrimSpace(newName)); err != nil {
+	if _, stderr, err := c.Runner.Run(ctx, ref.Host, nil, "rename-window", "-t", target, "--", strings.TrimSpace(newName)); err != nil {
 		return fmt.Errorf("rename-window %s: %w (%s)", target, err, strings.TrimSpace(stderr))
 	}
 	return nil
@@ -777,8 +777,25 @@ func (c *Client) SplitPane(ctx context.Context, ref SessionRef, horizontal bool,
 	return nil
 }
 
+// ValidPaneID reports whether id is a tmux pane id such as "%12". Anything else (a session
+// name, "{last}", a window target) would let a pane route act on a different target.
+func ValidPaneID(id string) bool {
+	if len(id) < 2 || len(id) > 12 || id[0] != '%' {
+		return false
+	}
+	for _, r := range id[1:] {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *Client) SelectPane(ctx context.Context, ref SessionRef, paneID string) error {
 	ref = ref.Normalized()
+	if !ValidPaneID(paneID) {
+		return fmt.Errorf("invalid pane id %q", paneID)
+	}
 	// Select the containing window first so focusing a pane in an inactive window brings it into view.
 	_, _, _ = c.Runner.Run(ctx, ref.Host, nil, "select-window", "-t", paneID)
 	if _, stderr, err := c.Runner.Run(ctx, ref.Host, nil, "select-pane", "-t", paneID); err != nil {
@@ -789,6 +806,9 @@ func (c *Client) SelectPane(ctx context.Context, ref SessionRef, paneID string) 
 
 func (c *Client) KillPane(ctx context.Context, ref SessionRef, paneID string) error {
 	ref = ref.Normalized()
+	if !ValidPaneID(paneID) {
+		return fmt.Errorf("invalid pane id %q", paneID)
+	}
 	if _, stderr, err := c.Runner.Run(ctx, ref.Host, nil, "kill-pane", "-t", paneID); err != nil {
 		return fmt.Errorf("kill-pane %s: %w (%s)", paneID, err, strings.TrimSpace(stderr))
 	}
@@ -870,7 +890,8 @@ func (c *Client) SendKeys(ctx context.Context, ref SessionRef, keys ...string) e
 	if len(keys) == 0 {
 		return nil
 	}
-	args := append([]string{"send-keys", "-t", ref.Name}, keys...)
+	// "--" keeps a key that starts with "-" from being read as a send-keys flag.
+	args := append([]string{"send-keys", "-t", ref.Name, "--"}, keys...)
 	if _, stderr, err := c.Runner.Run(ctx, ref.Host, nil, args...); err != nil {
 		return fmt.Errorf("send-keys to %s: %w (%s)", ref.String(), err, strings.TrimSpace(stderr))
 	}

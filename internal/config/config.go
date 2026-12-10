@@ -67,6 +67,7 @@ type Config struct {
 	UI             UIConfig                  `toml:"ui" json:"ui"`
 	Presets        map[string]Preset         `toml:"presets" json:"presets"`
 	Hosts          map[string]HostConfig     `toml:"hosts" json:"hosts"`
+	StrictHosts    bool                      `toml:"strict_hosts" json:"-"`
 	Compilers      map[string]CompilerConfig `toml:"compilers" json:"compilers"`
 }
 
@@ -221,6 +222,9 @@ func Load(path string) (*Config, error) {
 			}
 			cfg.Hosts[k] = v
 		}
+		if fileCfg.StrictHosts {
+			cfg.StrictHosts = true
+		}
 		for k, v := range fileCfg.Compilers {
 			key := NormalizeCompilerExt(k)
 			if len(v.Cmd) == 0 {
@@ -310,6 +314,10 @@ listen = "127.0.0.1:7682"
 # server by IP address or "localhost" (this blocks DNS rebinding). List any
 # other host name you use to reach it, for example a LAN name:
 # allowed_hosts = ["devbox.lan"]
+
+# By default any "name@host" is tried as an ssh destination (zero-config SSH).
+# Set this to only allow the hosts listed under [hosts]:
+# strict_hosts = true
 
 [presets.shell]
 cmd = []
