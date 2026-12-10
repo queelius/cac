@@ -998,6 +998,16 @@
     return parts.length <= 2 ? p : '…/' + parts.slice(-2).join('/');
   }
 
+  function normalizeDirPath(p) {
+    if (!p) return '';
+    const trimmed = String(p).replace(/\/+$/, '');
+    return trimmed || '/';
+  }
+
+  function sessionPath(id) {
+    return '/s/' + encodeURIComponent(id).replace(/%40/g, '@');
+  }
+
   // Themes
   function currentThemeObj() {
     return state.themes.find((t) => t.id === state.themeId) || state.themes[0] || null;
@@ -1226,7 +1236,7 @@
       <div class="session-item ${selCls} ${waitCls}" data-id="${escHTML(s.id)}"${dragAttr}>
         <div class="s-row">
           <span class="dot ${escHTML(s.status)}" title="${escHTML(s.status)}"></span>
-          <a class="s-name s-name-link" href="/s/${encodeURIComponent(s.id)}" data-session-link="${escHTML(s.id)}">${escHTML(s.name)}</a>
+          <a class="s-name s-name-link" href="${sessionPath(s.id)}" data-session-link="${escHTML(s.id)}">${escHTML(s.name)}</a>
           ${unreadHTML}${remoteIcon}${hostTag}
           <span class="s-tag">${escHTML(s.agent || s.command)}</span>
           <button class="pin-btn ${pinCls}" data-pin="${escHTML(s.id)}" data-pinned="${s.pinned ? '1' : '0'}" title="${s.pinned ? 'Unfavorite session' : 'Favorite session (pin to top)'}">${pinIcon}</button>
@@ -1475,7 +1485,8 @@
     const subParts = [s.project ? `[${s.project}]` : '', s.git_branch ? `⎇ ${s.git_branch}` : '', s.status];
     $('activeSub').textContent = subParts.filter(Boolean).join(' · ');
 
-    const isDirPinned = !!(s.cwd && state.pinnedDirs.some((d) => (d.host || 'local') === (s.host || 'local') && d.dir === s.cwd));
+    const normCwd = normalizeDirPath(s.cwd);
+    const isDirPinned = !!(normCwd && state.pinnedDirs.some((d) => (d.host || 'local') === (s.host || 'local') && normalizeDirPath(d.dir) === normCwd));
     const pinDirBtn = $('btnPinDir');
     if (pinDirBtn) {
       pinDirBtn.textContent = isDirPinned ? '📌 Pinned' : '📌 Pin Dir';
@@ -2197,7 +2208,7 @@
     const rank = { waiting: 0, working: 1, idle: 2, exited: 3 };
     const ordered = [...all].sort((a, b) => (rank[a.status] ?? 9) - (rank[b.status] ?? 9) || a.id.localeCompare(b.id));
     const sessionRows = ordered.map((s) => `
-      <a class="bar-row" href="/s/${encodeURIComponent(s.id)}" data-dash-open="${escHTML(s.id)}" style="text-decoration:none;color:inherit;padding:4px 6px;border-radius:5px;cursor:pointer;">
+      <a class="bar-row" href="${sessionPath(s.id)}" data-dash-open="${escHTML(s.id)}" style="text-decoration:none;color:inherit;padding:4px 6px;border-radius:5px;cursor:pointer;">
         <span class="dot ${escHTML(s.status)}"></span>
         <span style="font-family:var(--mono);font-weight:600;min-width:110px;">${escHTML(s.id)}</span>
         <span class="s-tag">${escHTML(s.agent || s.command)}</span>
@@ -2283,9 +2294,9 @@
       if (state.panes[0].sessionId) qs.set('a', state.panes[0].sessionId);
       if (state.panes[1].sessionId) qs.set('b', state.panes[1].sessionId);
     } else if (state.panes[0].sessionId) {
-      path = '/s/' + encodeURIComponent(state.panes[0].sessionId);
+      path = sessionPath(state.panes[0].sessionId);
     } else if (state.missingSessionId) {
-      path = '/s/' + encodeURIComponent(state.missingSessionId);
+      path = sessionPath(state.missingSessionId);
     }
     if (state.readerOpen && (state.view === 'focus' || state.view === 'split')) {
       const f = state.previewFiles.find((x) => x.path === state.previewPath);
@@ -2407,9 +2418,10 @@
 
   function sessionsForPinnedDir(d) {
     const host = d.host || 'local';
-    const prefix = d.dir.endsWith('/') ? d.dir : d.dir + '/';
+    const target = normalizeDirPath(d.dir);
+    if (!target) return [];
     return state.sessions.filter((s) =>
-      (s.host || 'local') === host && s.cwd && (s.cwd === d.dir || s.cwd.startsWith(prefix))
+      (s.host || 'local') === host && normalizeDirPath(s.cwd) === target
     );
   }
 
@@ -2502,11 +2514,12 @@
     const s = state.sessions.find((x) => x.id === selectedId());
     if (!s || !s.cwd) return;
     const host = s.host || 'local';
-    const existing = state.pinnedDirs.find((d) => (d.host || 'local') === host && d.dir === s.cwd);
+    const normCwd = normalizeDirPath(s.cwd);
+    const existing = state.pinnedDirs.find((d) => (d.host || 'local') === host && normalizeDirPath(d.dir) === normCwd);
     try {
       if (existing) {
-        await api(`/api/pinned-dirs?dir=${encodeURIComponent(s.cwd)}&host=${encodeURIComponent(host)}`, { method: 'DELETE' });
-        showToast(`Unpinned ${shortPath(s.cwd)}`);
+        await api(`/api/pinned-dirs?dir=${encodeURIComponent(existing.dir)}&host=${encodeURIComponent(host)}`, { method: 'DELETE' });
+        showToast(`Unpinned ${shortPath(existing.dir)}`);
       } else {
         await api('/api/pinned-dirs', {
           method: 'POST',
@@ -3233,7 +3246,7 @@
       const act = item.dataset.ctx;
       closePopovers();
       if (!id) return;
-      if (act === 'open-tab') window.open(`/s/${encodeURIComponent(id)}`, '_blank', 'noopener');
+      if (act === 'open-tab') window.open(sessionPath(id), '_blank', 'noopener');
       else if (act === 'pin') {
         const s = state.sessions.find((x) => x.id === id);
         if (!s) return;

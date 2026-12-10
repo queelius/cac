@@ -362,7 +362,7 @@ function boot({ pathname, search = '', storageInit = {}, fetchImpl }) {
   getEl('terminal0').parentElement = makeEl('paneTerm0');
   getEl('terminal1').parentElement = makeEl('paneTerm1');
   // Expose internal helpers at the end of the IIFE for direct verification.
-  const instrumented = inlineJS.replace('init();\n})();', 'window.__test = { state, setUIPref, loadPreviewFileList, selectSessionInPane, applySnapshot, parseNtmuxShortcut, visibleSidebarSessions, openPinnedContextMenu, closePopovers, buildPaletteItems }; init();\n})();');
+  const instrumented = inlineJS.replace('init();\n})();', 'window.__test = { state, setUIPref, loadPreviewFileList, selectSessionInPane, applySnapshot, parseNtmuxShortcut, visibleSidebarSessions, openPinnedContextMenu, closePopovers, buildPaletteItems, sessionsForPinnedDir, openPinnedDir, normalizeDirPath, sessionPath, parseRoute, buildRouteURL, renderDashboard }; init();\n})();');
   vm.runInNewContext(instrumented, ctx);
   return { ctx, els, store, wsURLs, loc, historyCalls, pinnedCtxItems, getXtermKeyHandler: () => xtermKeyHandler };
 }
@@ -590,6 +590,98 @@ const jsonRes = (obj, status = 200) => Promise.resolve({ ok: status >= 200 && st
   nav.ctx.__test.openPinnedContextMenu(openTarget, 120, 240);
   await pOpen.click();
   assert.strictEqual(nav.ctx.__test.state.panes[0].sessionId, 'alpha', 'Open / Focus should focus live session for pinned dir');
+
+  // 10. Pinned dir exact-path matching: subdirectories must NOT match, trailing slashes normalize (root '/' preserved).
+  const pinApiCalls = [];
+  const frodoPinned = { host: 'frodo', dir: '/home/spinoza', label: 'spinoza', exists: true, tags: [], note: '' };
+  let pinSessions = [
+    { id: 'test@frodo', name: 'test', host: 'frodo', status: 'idle', cwd: '/home/spinoza/test' },
+  ];
+  const pinFetch = (url, opts = {}) => {
+    pinApiCalls.push({ url, method: opts.method || 'GET', body: opts.body || '' });
+    if (url === '/api/sessions' && (!opts.method || opts.method === 'GET')) {
+      return jsonRes({ sessions: pinSessions, host_errors: [] });
+    }
+    if (url === '/api/sessions' && opts.method === 'POST') {
+      const created = { id: 'spinoza@frodo', name: 'spinoza', host: 'frodo', status: 'idle', cwd: '/home/spinoza' };
+      pinSessions = [...pinSessions, created];
+      return jsonRes({ session: created });
+    }
+    if (url === '/api/pinned-dirs' && (!opts.method || opts.method === 'GET')) {
+      return jsonRes({ pinned_dirs: [frodoPinned] });
+    }
+    return baseFetch(url, opts);
+  };
+  const pinApp = boot({ pathname: '/', fetchImpl: pinFetch });
+  await new Promise((r) => setTimeout(r, 80));
+
+  // Subdirectory /home/spinoza/test on frodo must NOT match pinned /home/spinoza.
+  assert.deepStrictEqual(
+    Array.from(pinApp.ctx.__test.sessionsForPinnedDir(frodoPinned).map((s) => s.id)),
+    [],
+    'subdirectory session /home/spinoza/test must not match pinned /home/spinoza'
+  );
+  assert.strictEqual(pinApp.els.btnPinDir.classList.contains('active-tab'), false, 'subdirectory cwd must not be marked pinned');
+
+  // Clicking the pinned dir creates a new session in /home/spinoza on frodo rather than focusing test@frodo.
+  await pinApp.ctx.__test.openPinnedDir(frodoPinned);
+  const createCall = pinApiCalls.find((c) => c.url === '/api/sessions' && c.method === 'POST');
+  assert(createCall, 'clicking pinned dir with only subdirectory session must POST /api/sessions');
+  const createBody = JSON.parse(createCall.body);
+  assert.strictEqual(createBody.host, 'frodo', 'created session host should be frodo');
+  assert.strictEqual(createBody.cwd, '/home/spinoza', 'created session cwd should be /home/spinoza');
+  assert.strictEqual(pinApp.ctx.__test.state.panes[0].sessionId, 'spinoza@frodo', 'should focus newly created session');
+
+  // Exact path /home/spinoza and trailing-slash /home/spinoza/ on frodo BOTH match.
+  assert.deepStrictEqual(
+    Array.from(pinApp.ctx.__test.sessionsForPinnedDir(frodoPinned).map((s) => s.id)),
+    ['spinoza@frodo'],
+    'exact /home/spinoza session should match pinned /home/spinoza'
+  );
+  pinApp.ctx.__test.applySnapshot({
+    sessions: [
+      { id: 'test@frodo', name: 'test', host: 'frodo', status: 'idle', cwd: '/home/spinoza/test' },
+      { id: 'home-slash@frodo', name: 'home-slash', host: 'frodo', status: 'idle', cwd: '/home/spinoza/' },
+      { id: 'home-local', name: 'home-local', host: 'local', status: 'idle', cwd: '/home/spinoza' },
+    ],
+    host_errors: [],
+  });
+  assert.deepStrictEqual(
+    Array.from(pinApp.ctx.__test.sessionsForPinnedDir(frodoPinned).map((s) => s.id)),
+    ['home-slash@frodo'],
+    'trailing-slash /home/spinoza/ session on frodo should match pinned /home/spinoza'
+  );
+  // Active bar isDirPinned normalizes trailing slashes consistently.
+  pinApp.ctx.__test.selectSessionInPane(0, 'home-slash@frodo');
+  assert.strictEqual(pinApp.els.btnPinDir.classList.contains('active-tab'), true, 'trailing-slash cwd should match pinned dir in updateActiveBar');
+  // Clicking pinned dir now focuses home-slash@frodo without creating another session.
+  const postsBefore = pinApiCalls.filter((c) => c.url === '/api/sessions' && c.method === 'POST').length;
+  pinApp.ctx.__test.selectSessionInPane(0, 'test@frodo');
+  await pinApp.ctx.__test.openPinnedDir(frodoPinned);
+  assert.strictEqual(pinApp.ctx.__test.state.panes[0].sessionId, 'home-slash@frodo', 'clicking pinned dir with matching session should focus it');
+  assert.strictEqual(
+    pinApiCalls.filter((c) => c.url === '/api/sessions' && c.method === 'POST').length,
+    postsBefore,
+    'clicking pinned dir with matching session must not create a new session'
+  );
+  // Root path '/' preserves '/' while stripping trailing slashes on non-root paths.
+  assert.strictEqual(pinApp.ctx.__test.normalizeDirPath('/'), '/');
+  assert.strictEqual(pinApp.ctx.__test.normalizeDirPath('///'), '/');
+  assert.strictEqual(pinApp.ctx.__test.normalizeDirPath('/home/spinoza///'), '/home/spinoza');
+
+  // 11. Remote session URLs keep literal '@' instead of '%40' while parseRoute decodes both forms.
+  assert.strictEqual(pinApp.ctx.__test.sessionPath('frodo-demo@frodo'), '/s/frodo-demo@frodo');
+  assert.strictEqual(pinApp.ctx.__test.sessionPath('a b@frodo'), '/s/a%20b@frodo');
+  assert.strictEqual(pinApp.loc.pathname, '/s/home-slash@frodo', 'active remote session URL should keep literal @');
+  assert.strictEqual(pinApp.ctx.__test.buildRouteURL(), '/s/home-slash@frodo', 'buildRouteURL should keep literal @');
+  assert(pinApp.els.sessionList.innerHTML.includes('href="/s/home-slash@frodo"'), 'sidebar link should keep literal @');
+  assert(!pinApp.els.sessionList.innerHTML.includes('%40'), 'sidebar link should not percent-encode @');
+  pinApp.ctx.__test.renderDashboard();
+  assert(pinApp.els.dashView.innerHTML.includes('href="/s/home-slash@frodo"'), 'dashboard link should keep literal @');
+  pinApp.loc.pathname = '/s/frodo-demo@frodo';
+  assert.strictEqual(pinApp.ctx.__test.parseRoute().id, 'frodo-demo@frodo', 'parseRoute should parse literal @');
+  pinApp.loc.pathname = '/s/frodo-demo%40frodo';
+  assert.strictEqual(pinApp.ctx.__test.parseRoute().id, 'frodo-demo@frodo', 'parseRoute should still decode %40');
 
   console.log('ALL_UI_REGRESSIONS_OK');
 })().catch((e) => { console.error(e); process.exit(1); });
