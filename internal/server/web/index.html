@@ -777,9 +777,7 @@
     compileViewMode: 'output',
     compiling: false,
     lastCompiledMtime: {},
-    lastCompiler: '',
-    compileLog: '',
-    compileError: '',
+    compileStateByPath: {},
     authRequired: false,
     presets: {},
     hosts: ['local'],
@@ -1703,13 +1701,17 @@
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.ok) {
-        state.compileError = (data.error || `HTTP ${res.status}`) + (data.log ? '\n\n' + data.log : '');
-        state.compileLog = '';
-        state.lastCompiler = data.compiler || '';
+        state.compileStateByPath[srcPath] = {
+          error: (data.error || `HTTP ${res.status}`) + (data.log ? '\n\n' + data.log : ''),
+          log: '',
+          compiler: data.compiler || '',
+        };
       } else {
-        state.compileError = '';
-        state.compileLog = data.log || '';
-        state.lastCompiler = data.compiler || '';
+        state.compileStateByPath[srcPath] = {
+          error: '',
+          log: data.log || '',
+          compiler: data.compiler || '',
+        };
         if (data.output_path) {
           state.compileViewMode = 'output';
           const outPath = data.output_path;
@@ -1720,10 +1722,10 @@
         }
       }
     } catch (err) {
-      state.compileError = err.message;
+      state.compileStateByPath[srcPath] = { error: err.message, log: '', compiler: '' };
     } finally {
       state.compiling = false;
-      refreshReader(true);
+      if (state.previewPath === srcPath) refreshReader(true);
     }
   }
 
@@ -1758,13 +1760,19 @@
 
     const meta = state.previewFiles.find((f) => f.path === target);
     const mtime = meta ? meta.mtime : Date.now();
-    if (!force && mtime === state.previewMtime && body.dataset.renderedPath === target) {
-      return; // File unchanged — skip reload so PDF scroll position stays rock-solid!
+    const ext = (meta && meta.ext) || ('.' + target.split('.').pop().toLowerCase());
+    const compilerCfgForKey = state.previewCompilers[ext];
+    const siblingOutPath = (compilerCfgForKey && compilerCfgForKey.output_ext)
+      ? (target.slice(0, -ext.length) + compilerCfgForKey.output_ext)
+      : '';
+    const siblingOutMeta = siblingOutPath ? state.previewFiles.find((f) => f.path === siblingOutPath) : null;
+    const renderKey = `${mtime}:${siblingOutMeta ? siblingOutMeta.mtime : 0}`;
+    if (!force && renderKey === state.previewMtime && body.dataset.renderedPath === target) {
+      return; // Source & compiled output both unchanged — skip reload so PDF scroll position stays rock-solid!
     }
-    state.previewMtime = mtime;
+    state.previewMtime = renderKey;
     body.dataset.renderedPath = target;
 
-    const ext = (meta && meta.ext) || ('.' + target.split('.').pop().toLowerCase());
     const fileURL = `/api/file?path=${encodeURIComponent(target)}&v=${mtime}`;
     pop.href = fileURL;
     pop.style.display = 'inline-block';
@@ -1806,16 +1814,17 @@
         const outURL = outPath ? `/api/file?path=${encodeURIComponent(outPath)}&v=${outMeta ? outMeta.mtime : mtime}` : '';
         if (showOut && outURL) pop.href = outURL;
 
+        const cState = state.compileStateByPath[target] || { error: '', log: '', compiler: '' };
         body.classList.add('pdf-mode');
-        const errHTML = state.compileError
-          ? `<pre style="margin:0;padding:8px 10px;background:rgba(248,81,73,.12);color:var(--exited);border-bottom:1px solid var(--border);max-height:160px;overflow:auto;font-size:11px;flex-shrink:0;">${escHTML(state.compileError)}</pre>`
-          : (!outPath && state.compileLog
-            ? `<pre style="margin:0;padding:8px 10px;background:var(--bg);color:var(--text);border-bottom:1px solid var(--border);max-height:160px;overflow:auto;font-size:11px;flex-shrink:0;">${escHTML(state.compileLog)}</pre>`
+        const errHTML = cState.error
+          ? `<pre style="margin:0;padding:8px 10px;background:rgba(248,81,73,.12);color:var(--exited);border-bottom:1px solid var(--border);max-height:160px;overflow:auto;font-size:11px;flex-shrink:0;">${escHTML(cState.error)}</pre>`
+          : (!outPath && cState.log
+            ? `<pre style="margin:0;padding:8px 10px;background:var(--bg);color:var(--text);border-bottom:1px solid var(--border);max-height:160px;overflow:auto;font-size:11px;flex-shrink:0;">${escHTML(cState.log)}</pre>`
             : '');
         const outLabel = outExt ? outExt.slice(1).toUpperCase() : 'Output';
         const statusText = state.compiling
           ? 'Compiling…'
-          : (state.compileError ? 'Compile failed' : (hasOutput ? `${state.lastCompiler || outLabel} · ready` : (state.lastCompiler ? `${state.lastCompiler} · ok` : 'Not compiled yet')));
+          : (cState.error ? 'Compile failed' : (hasOutput ? `${cState.compiler || outLabel} · ready` : (cState.compiler ? `${cState.compiler} · ok` : 'Not compiled yet')));
         const toolbar = `
           <div style="display:flex;align-items:center;gap:6px;padding:6px 10px;border-bottom:1px solid var(--border);background:var(--bg-panel);flex-shrink:0;flex-wrap:wrap;">
             <button id="btnCompileFile" class="primary" ${state.compiling ? 'disabled' : ''}>${state.compiling ? 'Compiling…' : `Compile${outExt ? ' ' + outLabel : ''}`}</button>
@@ -1844,7 +1853,7 @@
         if (isStale()) return;
         body.innerHTML = `<div style="display:flex;flex-direction:column;height:100%;min-height:0;">${toolbar}${errHTML}${content}</div>`;
 
-        $('btnCompileFile').addEventListener('click', () => { state.compileError = ''; compilePreviewFile(target, mtime); });
+        $('btnCompileFile').addEventListener('click', () => { state.compileStateByPath[target] = { error: '', log: '', compiler: '' }; compilePreviewFile(target, mtime); });
         $('cbAutoCompile').addEventListener('change', (e) => {
           state.autoCompile = e.target.checked;
           localStorage.setItem('ntmux_auto_compile', state.autoCompile ? '1' : '0');
@@ -2059,10 +2068,19 @@
         setView(route.view);
       } else if (route.view === 'split') {
         state.missingSessionId = '';
-        const a = has(route.a) ? route.a : (state.panes[0].sessionId || firstId);
-        if (a) selectSessionInPane(0, a);
         setView('split');
-        if (has(route.b)) selectSessionInPane(1, route.b);
+        if (route.a) {
+          if (has(route.a)) selectSessionInPane(0, route.a);
+          else { state.panes[0].sessionId = null; disconnectPane(state.panes[0]); }
+        } else if (!state.panes[0].sessionId && firstId) {
+          selectSessionInPane(0, firstId);
+        }
+        if (route.b) {
+          if (has(route.b)) selectSessionInPane(1, route.b);
+          else { state.panes[1].sessionId = null; disconnectPane(state.panes[1]); }
+        }
+        renderSidebar();
+        updateActiveBar();
       } else {
         setView('focus');
         if (route.id) {

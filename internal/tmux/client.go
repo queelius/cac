@@ -480,7 +480,11 @@ func (c *Client) ListSessions(ctx context.Context, host string, includeScreen bo
 						sessions[idx].Tail = tail
 					} else {
 						capturedAt := c.Now().Unix()
-						captured, err := c.CapturePane(ctx, ref, ScreenCaptureLines, false)
+						target := sessions[idx].PaneID
+						if target == "" {
+							target = ref.Name
+						}
+						captured, err := c.captureTarget(ctx, ref.Host, target, ScreenCaptureLines, false)
 						if err == nil {
 							tail = TailPreview(captured, 4)
 							sessions[idx].Status = ClassifyStatus(sessions[idx].Dead, hi.status, hi.ts, sessions[idx].LastActivityAt, captured, now)
@@ -781,16 +785,20 @@ const ScreenCaptureLines = 60
 // CapturePane reads recent lines from the session's active pane.
 func (c *Client) CapturePane(ctx context.Context, ref SessionRef, lines int, ansi bool) (string, error) {
 	ref = ref.Normalized()
+	return c.captureTarget(ctx, ref.Host, ref.Name, lines, ansi)
+}
+
+func (c *Client) captureTarget(ctx context.Context, host, target string, lines int, ansi bool) (string, error) {
 	if lines <= 0 {
 		lines = 100
 	}
-	args := []string{"capture-pane", "-t", ref.Name, "-p", "-J", "-S", fmt.Sprintf("-%d", lines)}
+	args := []string{"capture-pane", "-t", target, "-p", "-J", "-S", fmt.Sprintf("-%d", lines)}
 	if ansi {
 		args = append(args, "-e")
 	}
-	stdout, stderr, err := c.Runner.Run(ctx, ref.Host, nil, args...)
+	stdout, stderr, err := c.Runner.Run(ctx, host, nil, args...)
 	if err != nil {
-		return "", fmt.Errorf("capture %s: %w (%s)", ref.String(), err, strings.TrimSpace(stderr))
+		return "", fmt.Errorf("capture %s: %w (%s)", target, err, strings.TrimSpace(stderr))
 	}
 	return stdout, nil
 }

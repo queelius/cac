@@ -37,6 +37,7 @@ type Server struct {
 	refreshMu    sync.Mutex
 	snapMu       sync.RWMutex
 	snapAt       time.Time
+	snapGen      uint64 // incremented on invalidateSnapshot so an in-flight poll never marks stale data fresh
 	snapPayload  string
 	snapSig      string         // payload signature excluding ticking idle_seconds so idle SSE pushes 0 bytes
 	snapSessions []tmux.Session // parsed form of snapPayload, for cheap per-session lookups
@@ -70,6 +71,7 @@ func (s *Server) snapshotJSON(ctx context.Context) (payload string, sig string) 
 		s.snapMu.RUnlock()
 		return p, sg
 	}
+	gen := s.snapGen
 	s.snapMu.RUnlock()
 
 	sessions, hostErrs := s.Client.ListAllHosts(ctx, true)
@@ -99,7 +101,10 @@ func (s *Server) snapshotJSON(ctx context.Context) (payload string, sig string) 
 	s.snapPayload = p
 	s.snapSig = sg
 	s.snapSessions = nonNilS
-	s.snapAt = time.Now()
+	// Only mark fresh if no mutation invalidated the snapshot while this poll was in flight.
+	if s.snapGen == gen {
+		s.snapAt = time.Now()
+	}
 	s.snapMu.Unlock()
 	return p, sg
 }
@@ -222,6 +227,10 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 				writeJSONError(w, http.StatusUnauthorized, "unauthorized: login or provide Authorization: Bearer <token>")
 				return
 			}
+		}
+		if !s.checkMutationOrigin(r) {
+			writeJSONError(w, http.StatusForbidden, "cross-origin request blocked")
+			return
 		}
 		// Cap non-upload request bodies to 1MB to prevent memory exhaustion.
 		if r.Body != nil && r.URL.Path != "/api/upload" {
@@ -794,6 +803,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) invalidateSnapshot() {
 	s.snapMu.Lock()
+	s.snapGen++
 	s.snapAt = time.Time{}
 	s.snapMu.Unlock()
 	// Push the change to live SSE clients now instead of on their next tick.
@@ -1075,8 +1085,8 @@ func (s *Server) handleServeImageFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	clean := filepath.Clean(p)
-	ext := strings.ToLower(filepath.Ext(clean))
-	if !s.isAllowedPreviewExt(ext) {
+	reqExt := strings.ToLower(filepath.Ext(clean))
+	if !s.isAllowedPreviewExt(reqExt) {
 		writeJSONError(w, http.StatusForbidden, "unsupported preview file extension")
 		return
 	}
@@ -1090,14 +1100,21 @@ func (s *Server) handleServeImageFile(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "file path outside allowed directories ($HOME, /tmp)")
 		return
 	}
+	// Validate the resolved target's extension too so a symlink (e.g. a.md -> evil.html or a.png -> evil.svg)
+	// cannot bypass extension checks or skip the SVG sandbox CSP.
+	ext := strings.ToLower(filepath.Ext(resolved))
+	if !s.isAllowedPreviewExt(ext) {
+		writeJSONError(w, http.StatusForbidden, "unsupported preview file extension")
+		return
+	}
 	fi, err := os.Stat(resolved)
 	if err != nil || fi.IsDir() {
 		writeJSONError(w, http.StatusNotFound, "file not found")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	// Prevent inline SVG scripts from executing in the ntmux origin.
-	if ext == ".svg" {
+	// Prevent inline SVG or HTML scripts from executing in the ntmux origin.
+	if ext == ".svg" || ext == ".html" || ext == ".htm" {
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
 	}
 	if ext == ".pdf" {

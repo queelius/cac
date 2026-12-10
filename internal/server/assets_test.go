@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -434,5 +435,104 @@ const jsonRes = (obj, status = 200) => Promise.resolve({ ok: status >= 200 && st
 	}
 	if !strings.Contains(string(out), "ALL_UI_REGRESSIONS_OK") {
 		t.Fatalf("unexpected node output: %s", string(out))
+	}
+}
+
+func TestReaderJSSecurityAndEdgeCases(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	script := `
+const assert = require('assert');
+const { marked } = require('./web/vendor/marked.min.js');
+const { renderReaderHTML } = require('./web/reader.js');
+
+// 1. Raw HTML & script/event-handler XSS must be escaped.
+const xss = renderReaderHTML('<img src=x onerror="alert(1)"><script>alert(2)</script>\n\n[click](javascript:alert(3))', { marked });
+assert(!xss.includes('<script>'), 'script tag was not escaped: ' + xss);
+assert(!xss.includes('onerror="alert'), 'onerror handler was not escaped: ' + xss);
+assert(!xss.includes('javascript:'), 'javascript: URL was not blocked: ' + xss);
+assert(xss.includes('&lt;script&gt;'), 'expected escaped script tag');
+
+// 2. Literal @@CACHTML0@@ text must not crash or corrupt output.
+const lit = renderReaderHTML('Literal token @@CACHTML0@@ in text', { marked });
+assert(lit.includes('@@CACHTML0@@'), 'literal placeholder should survive intact');
+
+// 3. CommonMark longer closing fence keeps math raw inside code block.
+const fenced = renderReaderHTML('\x60\x60\x60\n$x^2$\n\x60\x60\x60\x60', { marked, katex: { renderToString: () => 'SHOULD_NOT_RENDER' } });
+assert(!fenced.includes('SHOULD_NOT_RENDER'), 'math inside longer-closed fence was rendered: ' + fenced);
+assert(fenced.includes('$x^2$'), 'raw math should remain inside code block');
+console.log('READER_SECURITY_OK');
+`
+	out, err := exec.Command("node", "-e", script).CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "READER_SECURITY_OK") {
+		t.Fatalf("reader.js security test failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestFileSymlinkExtensionAndCSRFAndOriginScheme(t *testing.T) {
+	srv := newAssetTestServer(t)
+	srv.Cfg.Token = "test-secret"
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	dir := t.TempDir()
+	// Symlink with allowed .md name pointing to disallowed .html target must be rejected (403).
+	htmlTarget := filepath.Join(dir, "evil.html")
+	_ = os.WriteFile(htmlTarget, []byte("<script>alert(1)</script>"), 0o644)
+	mdLink := filepath.Join(dir, "innocent.md")
+	_ = os.Symlink(htmlTarget, mdLink)
+
+	req, _ := http.NewRequest("GET", ts.URL+"/api/file?path="+mdLink, nil)
+	req.Header.Set("Authorization", "Bearer test-secret")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusForbidden {
+		t.Fatalf("symlink to .html should return 403, got %d", res.StatusCode)
+	}
+
+	// Symlink with .png name pointing to .svg target must still carry the sandbox CSP.
+	svgTarget := filepath.Join(dir, "pic.svg")
+	_ = os.WriteFile(svgTarget, []byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`), 0o644)
+	pngLink := filepath.Join(dir, "alias.png")
+	_ = os.Symlink(svgTarget, pngLink)
+
+	req, _ = http.NewRequest("GET", ts.URL+"/api/file?path="+pngLink, nil)
+	req.Header.Set("Authorization", "Bearer test-secret")
+	res, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || !strings.Contains(res.Header.Get("Content-Security-Policy"), "sandbox") {
+		t.Fatalf("symlink to .svg must have sandbox CSP: status=%d csp=%q", res.StatusCode, res.Header.Get("Content-Security-Policy"))
+	}
+
+	// Cookie-authenticated POST from a mismatched Origin (or wrong scheme) must be rejected (403).
+	loginRes, err := http.Post(ts.URL+"/api/auth/login", "application/json", strings.NewReader(`{"token":"test-secret"}`))
+	if err != nil || loginRes.StatusCode != http.StatusOK {
+		t.Fatalf("login failed: %v %v", loginRes, err)
+	}
+	cookies := loginRes.Cookies()
+	loginRes.Body.Close()
+
+	// Scheme mismatch: https:// on an http:// server must be rejected.
+	wrongScheme := strings.Replace(ts.URL, "http://", "https://", 1)
+	postReq, _ := http.NewRequest("POST", ts.URL+"/api/pinned-dirs", strings.NewReader(`{"dir":"/tmp"}`))
+	postReq.Header.Set("Content-Type", "application/json")
+	postReq.Header.Set("Origin", wrongScheme)
+	for _, c := range cookies {
+		postReq.AddCookie(c)
+	}
+	postRes, err := http.DefaultClient.Do(postReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	postRes.Body.Close()
+	if postRes.StatusCode != http.StatusForbidden {
+		t.Fatalf("cookie POST with wrong scheme Origin should return 403, got %d", postRes.StatusCode)
 	}
 }

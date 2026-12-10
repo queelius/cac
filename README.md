@@ -86,7 +86,7 @@ composer = false          # prompt composer dock below terminal
 # Preview compilers (built-in defaults: tex -> .pdf, typ -> .pdf, dot -> .svg)
 # Placeholders: {file}, {path}, {stem}, {dir}, {output}. Set cmd = [] to disable.
 [compilers.tex]
-cmd = ["latexmk", "-pdf", "-interaction=nonstopmode", "-halt-on-error", "-no-shell-escape", "{file}"]
+cmd = ["latexmk", "-norc", "-pdf", "-interaction=nonstopmode", "-halt-on-error", "-no-shell-escape", "{file}"]
 output_ext = ".pdf"
 timeout_sec = 30
 
@@ -127,10 +127,10 @@ timeout_sec = 30
 
 `ntmux` provides direct shell access to your `tmux` sessions, so it is hardened for remote/internet exposure:
 
-- **Fail-closed non-loopback bind:** `ntmux serve` refuses to bind any non-loopback address (`0.0.0.0`, LAN IP, etc.) without a strong token. Generate a 256-bit token with `ntmux token` and set `token = "..."` in `~/.config/ntmux/config.toml` (or `NTMUX_TOKEN` / `--token`).
+- **Fail-closed non-loopback bind:** `ntmux serve` refuses to bind any non-loopback address (`0.0.0.0`, LAN IP, etc.) without a configured token (generate a 256-bit token with `ntmux token` and set `token = "..."` in `~/.config/ntmux/config.toml`, `NTMUX_TOKEN`, or `--token`).
 - **No tokens in URLs or `localStorage`:** Browsers sign in via `POST /api/auth/login`, which sets an `HttpOnly; SameSite=Strict` (and `Secure` over HTTPS) HMAC-signed session cookie. Scripts and LLMs use `Authorization: Bearer <token>`. Query-string `?token=` is rejected.
-- **Cross-Site WebSocket Hijacking (CSWSH) protection:** Strict Same-Origin verification on WebSocket upgrades (`allowed_origins` configurable in `config.toml`).
-- **Brute-force rate limiting & headers:** Per-IP auth rate limiting (`429 Too Many Requests`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `HSTS` over HTTPS, sandboxed SVG serving, and `/api/file` + `/api/compile` restricted to `$HOME` and `/tmp`.
+- **Origin & CSRF protection:** Strict Same-Origin (scheme + host) verification on WebSocket upgrades and cookie-authenticated state-changing requests (`allowed_origins` configurable in `config.toml`).
+- **Brute-force rate limiting & headers:** Per-IP auth rate limiting (`429 Too Many Requests`), `X-Frame-Options: SAMEORIGIN`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `HSTS` over HTTPS, sanitized Markdown previews, sandboxed SVG/HTML serving, and `/api/file` + `/api/compile` restricted to `$HOME` and `/tmp`.
 - **Recommended internet topologies:**
   - **Tailscale:** `tailscale serve 7682` (keeps `ntmux` on `127.0.0.1:7682` with Tailscale HTTPS + ACLs + optional `ntmux` token).
   - **Reverse proxy (Caddy / nginx / Cloudflare Tunnel):** run `ntmux serve --listen 127.0.0.1:7682 --token "$(ntmux token)" --trust-proxy` behind HTTPS.

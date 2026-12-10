@@ -38,6 +38,7 @@
         displayMode,
         throwOnError: false,
         strict: false,
+        trust: false,
       });
       return displayMode ? `<div class="katex-display-wrap">${html}</div>` : html;
     }
@@ -140,6 +141,42 @@
     return out;
   }
 
+  // Allow only safe URL schemes in Markdown links and images.
+  function safeMarkdownURL(href) {
+    const s = String(href || '').trim();
+    if (!s) return '';
+    if (s.startsWith('#') || s.startsWith('/api/file?')) return s;
+    if (/^(?:https?:|mailto:)/i.test(s)) return s;
+    return '';
+  }
+
+  // CommonMark-compliant fenced code extractor (closing fence may be >= opener length).
+  function stashFencedCodeBlocks(text, stashCode) {
+    const lines = text.split('\n');
+    const out = [];
+    for (let i = 0; i < lines.length; i++) {
+      const open = lines[i].match(/^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)$/);
+      if (open) {
+        const ch = open[1][0];
+        const len = open[1].length;
+        if (ch === '`' && open[2].includes('`')) {
+          out.push(lines[i]);
+          continue;
+        }
+        const closeRe = new RegExp(`^[ \\t]{0,3}${ch}{${len},}[ \\t]*$`);
+        let j = i + 1;
+        while (j < lines.length && !closeRe.test(lines[j])) j++;
+        if (j < lines.length) {
+          out.push(stashCode(lines.slice(i, j + 1).join('\n')));
+          i = j;
+          continue;
+        }
+      }
+      out.push(lines[i]);
+    }
+    return out.join('\n');
+  }
+
   function renderReaderHTML(rawText, opts = {}) {
     const katex = opts.katex || (typeof window !== 'undefined' ? window.katex : null);
     const marked = opts.marked || (typeof window !== 'undefined' ? window.marked : null);
@@ -147,22 +184,28 @@
 
     let text = String(rawText || '').replace(/\r\n/g, '\n');
 
+    // Choose a per-call sentinel that cannot collide with literal text in rawText.
+    let nonce = 'NTX' + Math.random().toString(36).slice(2, 10);
+    while (text.includes(nonce)) nonce += 'X';
+    const codeTag = (i) => `@@${nonce}CODE${i}@@`;
+    const htmlTag = (i) => `@@${nonce}HTML${i}@@`;
+
     // Step 1: Protect fenced code blocks & inline code spans so math inside code stays raw.
     const codeTokens = [];
     const stashCode = (m) => {
       const idx = codeTokens.length;
       codeTokens.push(m);
-      return `@@CACCODE${idx}@@`;
+      return codeTag(idx);
     };
-    text = text.replace(/(^|\n)[ \t]{0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?\n[ \t]{0,3}\2[ \t]*(?=\n|$)/g, stashCode);
+    text = stashFencedCodeBlocks(text, stashCode);
     text = text.replace(/(`+)([^\n`]+?)\1/g, stashCode);
 
-    // Step 2: Stash :cac: directives and rendered math HTML before Markdown parsing.
+    // Step 2: Stash :ntmux: directives and rendered math HTML before Markdown parsing.
     const htmlTokens = [];
     const stashHTML = (html, isBlock) => {
       const idx = htmlTokens.length;
       htmlTokens.push({ html, isBlock });
-      return isBlock ? `\n\n@@CACHTML${idx}@@\n\n` : `@@CACHTML${idx}@@`;
+      return isBlock ? `\n\n${htmlTag(idx)}\n\n` : htmlTag(idx);
     };
 
     // :ntmux:img / :cac:img and :ntmux:note / :cac:note directives
@@ -202,16 +245,36 @@
     const imgPaths = [...new Set((text.match(/\/(?:home|tmp|var)\/[^\s"'<>)\]]+\.(?:png|jpg|jpeg|webp|gif|svg)/gi) || []))];
 
     // Step 3: Restore code blocks/spans so marked formats them normally.
-    text = text.replace(/@@CACCODE(\d+)@@/g, (_, idx) => codeTokens[Number(idx)]);
+    const codeRe = new RegExp(`@@${nonce}CODE(\\d+)@@`, 'g');
+    text = text.replace(codeRe, (m, idx) => (codeTokens[Number(idx)] !== undefined ? codeTokens[Number(idx)] : m));
 
-    // Step 4: Parse Markdown.
-    let html = (marked && typeof marked.parse === 'function')
-      ? marked.parse(text, { gfm: true, breaks: true })
-      : `<pre>${escHTML(text)}</pre>`;
+    // Step 4: Parse Markdown with raw HTML escaped and unsafe URL schemes stripped (prevents XSS).
+    let html;
+    if (marked && typeof marked.parse === 'function') {
+      const renderer = typeof marked.Renderer === 'function' ? new marked.Renderer() : {};
+      renderer.html = (raw) => escHTML(typeof raw === 'string' ? raw : (raw && raw.text) || '');
+      renderer.link = (href, title, linkText) => {
+        const safe = safeMarkdownURL(href);
+        if (!safe) return escHTML(linkText || href || '');
+        const t = title ? ` title="${escHTML(title)}"` : '';
+        return `<a href="${escHTML(safe)}"${t} target="_blank" rel="noopener noreferrer">${linkText}</a>`;
+      };
+      renderer.image = (href, title, alt) => {
+        const safe = safeMarkdownURL(href);
+        if (!safe) return escHTML(alt || '');
+        const t = title ? ` title="${escHTML(title)}"` : '';
+        return `<img class="cac-inline-img" src="${escHTML(safe)}" alt="${escHTML(alt || '')}"${t} />`;
+      };
+      html = marked.parse(text, { gfm: true, breaks: true, renderer });
+    } else {
+      html = `<pre>${escHTML(text)}</pre>`;
+    }
 
-    // Step 5: Restore rendered KaTeX & :cac: HTML tokens cleanly.
-    html = html.replace(/<p>\s*@@CACHTML(\d+)@@\s*<\/p>/g, (_, idx) => htmlTokens[Number(idx)].html);
-    html = html.replace(/@@CACHTML(\d+)@@/g, (_, idx) => htmlTokens[Number(idx)].html);
+    // Step 5: Restore rendered KaTeX & :ntmux: HTML tokens cleanly.
+    const blockHtmlRe = new RegExp(`<p>\\s*@@${nonce}HTML(\\d+)@@\\s*</p>`, 'g');
+    const inlineHtmlRe = new RegExp(`@@${nonce}HTML(\\d+)@@`, 'g');
+    html = html.replace(blockHtmlRe, (m, idx) => (htmlTokens[Number(idx)] ? htmlTokens[Number(idx)].html : m));
+    html = html.replace(inlineHtmlRe, (m, idx) => (htmlTokens[Number(idx)] ? htmlTokens[Number(idx)].html : m));
 
     if (imgPaths.length > 0) {
       html += `<hr style="border-color:var(--border);margin:16px 0;" /><div style="font-size:11px;color:var(--muted);margin-bottom:6px;">Detected images in output:</div>`;

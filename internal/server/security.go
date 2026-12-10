@@ -171,19 +171,23 @@ func (s *Server) isAuthenticated(r *http.Request) bool {
 	return false
 }
 
-// checkWSOrigin enforces strict Same-Origin on WebSocket upgrades to prevent
-// Cross-Site WebSocket Hijacking (CSWSH) when authenticated via cookies.
+// checkWSOrigin enforces strict Same-Origin (scheme + host) on WebSocket upgrades and
+// browser state-changing requests to prevent CSWSH and cross-origin CSRF.
 func (s *Server) checkWSOrigin(r *http.Request) bool {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
-		// Non-browser WebSocket clients (Go/Python/curl) do not send Origin.
+		// Non-browser clients (Go/Python/curl) do not send Origin.
 		return true
 	}
 	u, err := url.Parse(origin)
 	if err != nil || u.Host == "" {
 		return false
 	}
-	if strings.EqualFold(u.Host, r.Host) {
+	wantScheme := "http"
+	if s.isHTTPS(r) {
+		wantScheme = "https"
+	}
+	if strings.EqualFold(u.Scheme, wantScheme) && strings.EqualFold(u.Host, r.Host) {
 		return true
 	}
 	for _, allowed := range s.Cfg.AllowedOrigins {
@@ -192,6 +196,29 @@ func (s *Server) checkWSOrigin(r *http.Request) bool {
 		}
 	}
 	return false
+}
+
+// checkMutationOrigin protects cookie-authenticated state-changing requests from cross-origin CSRF.
+func (s *Server) checkMutationOrigin(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	// Explicit Bearer-token requests are not vulnerable to ambient browser cookie CSRF.
+	if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+		return true
+	}
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs == "cross-site" {
+		// Allow only if Origin is explicitly allowlisted.
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		for _, allowed := range s.Cfg.AllowedOrigins {
+			if origin != "" && strings.EqualFold(strings.TrimSpace(allowed), origin) {
+				return true
+			}
+		}
+		return false
+	}
+	return s.checkWSOrigin(r)
 }
 
 // withSecurityHeaders wraps all responses with defensive HTTP headers.

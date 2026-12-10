@@ -120,7 +120,7 @@ func Default() *Config {
 		Hosts: map[string]HostConfig{},
 		Compilers: map[string]CompilerConfig{
 			"tex": {
-				Cmd:        []string{"latexmk", "-pdf", "-interaction=nonstopmode", "-halt-on-error", "-no-shell-escape", "{file}"},
+				Cmd:        []string{"latexmk", "-norc", "-pdf", "-interaction=nonstopmode", "-halt-on-error", "-no-shell-escape", "{file}"},
 				OutputExt:  ".pdf",
 				TimeoutSec: 30,
 			},
@@ -340,7 +340,7 @@ description = "Antigravity CLI agent"
 # Placeholders: {file}, {path}, {stem}, {dir}, {output}. Set cmd = [] to disable.
 #
 # [compilers.tex]
-# cmd = ["latexmk", "-pdf", "-interaction=nonstopmode", "-halt-on-error", "-no-shell-escape", "{file}"]
+# cmd = ["latexmk", "-norc", "-pdf", "-interaction=nonstopmode", "-halt-on-error", "-no-shell-escape", "{file}"]
 # output_ext = ".pdf"
 # timeout_sec = 30
 
