@@ -106,6 +106,7 @@ $$
 
 type countingRunner struct {
 	activity     int64
+	winActivity  int64
 	captureCount atomic.Int32
 }
 
@@ -114,6 +115,7 @@ func (r *countingRunner) Run(_ context.Context, _ string, _ io.Reader, args ...s
 		fields := []string{
 			"demo", "1", "bash", "1", "%0", "1", "1", "", "/tmp", "bash", "0", "0",
 			"1000", fmt.Sprintf("%d", r.activity), "0", "", "", "", "", "", "0", "", "", "", "120", "40",
+			fmt.Sprintf("%d", r.winActivity),
 		}
 		return strings.Join(fields, fieldSep) + "\n", "", nil
 	}
@@ -156,6 +158,85 @@ func TestScreenCacheSkipsIdleCapture(t *testing.T) {
 	}
 	if got := cr.captureCount.Load(); got != 2 {
 		t.Fatalf("expected 2 captures after activity change, got %d", got)
+	}
+}
+
+func TestScreenCacheSeesDetachedOutputAndSameSecondCaptures(t *testing.T) {
+	cfg := config.Default()
+	cr := &countingRunner{activity: 1000, winActivity: 1000}
+	client := NewClient(cfg, cr)
+	client.Meta = meta.Open(t.TempDir() + "/meta.json")
+	now := int64(1050)
+	client.Now = func() time.Time { return time.Unix(now, 0) }
+	list := func() Session {
+		t.Helper()
+		l, err := client.ListSessions(context.Background(), "local", true)
+		if err != nil || len(l) != 1 {
+			t.Fatalf("ListSessions: %v %v", l, err)
+		}
+		return l[0]
+	}
+
+	list()
+	list()
+	if got := cr.captureCount.Load(); got != 1 {
+		t.Fatalf("expected 1 capture while idle, got %d", got)
+	}
+
+	// Output in a detached session moves only window_activity; it must invalidate the cache
+	// and count as the session's last activity.
+	cr.winActivity = 1040
+	if s := list(); s.LastActivityAt != 1040 || s.IdleSeconds != 10 {
+		t.Fatalf("expected activity from window_activity, got last=%d idle=%d", s.LastActivityAt, s.IdleSeconds)
+	}
+	if got := cr.captureCount.Load(); got != 2 {
+		t.Fatalf("expected recapture after detached output, got %d", got)
+	}
+
+	// A capture in the same second as the latest activity may have missed output, so it
+	// is not trusted: the next listing captures again even with unchanged activity.
+	cr.winActivity = now
+	list()
+	list()
+	if got := cr.captureCount.Load(); got != 4 {
+		t.Fatalf("expected same-second captures to be retried, got %d", got)
+	}
+	now++ // once the second has passed, the next capture is trusted
+	list()
+	list()
+	if got := cr.captureCount.Load(); got != 5 {
+		t.Fatalf("expected cache hit after the activity second passed, got %d", got)
+	}
+}
+
+func TestCachedScreenMatchesSnapshotState(t *testing.T) {
+	cfg := config.Default()
+	cr := &countingRunner{activity: 1000}
+	client := NewClient(cfg, cr)
+	client.Meta = meta.Open(t.TempDir() + "/meta.json")
+	client.Now = func() time.Time { return time.Unix(1050, 0) }
+
+	list, err := client.ListSessions(context.Background(), "local", true)
+	if err != nil || len(list) == 0 {
+		t.Fatalf("ListSessions: %v %v", list, err)
+	}
+	s := list[0]
+	if _, ok := client.CachedScreen(s); !ok {
+		t.Fatal("expected cached screen right after listing")
+	}
+	before := cr.captureCount.Load()
+	for _, stale := range []func(Session) Session{
+		func(x Session) Session { x.LastActivityAt++; return x },
+		func(x Session) Session { x.PaneID = "%999"; return x },
+		func(x Session) Session { x.Dead = !x.Dead; return x },
+		func(x Session) Session { x.Name = "other"; return x },
+	} {
+		if _, ok := client.CachedScreen(stale(s)); ok {
+			t.Fatal("cache must miss when the session state changed")
+		}
+	}
+	if cr.captureCount.Load() != before {
+		t.Fatal("CachedScreen must never run tmux")
 	}
 }
 
@@ -204,6 +285,12 @@ func TestIntegrationTmuxLifecycle(t *testing.T) {
 
 	// Send text containing quotes & shell tokens safely via load-buffer/paste-buffer.
 	ref := ParseRef("demo")
+	if err := client.HasSession(ctx, ref); err != nil {
+		t.Fatalf("HasSession(demo): %v", err)
+	}
+	if err := client.HasSession(ctx, ParseRef("dem")); err == nil {
+		t.Fatal("HasSession must use exact names, not tmux prefix matching")
+	}
 	if err := client.SendText(ctx, ref, `echo "CAC_INTEGRATION_OK_42"`, true); err != nil {
 		t.Fatalf("SendText failed: %v", err)
 	}

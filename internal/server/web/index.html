@@ -6,8 +6,7 @@
   <title>ntmux — ntmux is Not tmux</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.min.css" />
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" />
+  <link rel="stylesheet" href="/static/__NTMUX_ASSET_V__/vendor/xterm.css" />
   <style>
     :root {
       --bg: #0d1117;
@@ -620,15 +619,39 @@
 
 <div class="toast" id="toast"></div>
 
-<script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@xterm/addon-web-links@0.11.0/lib/addon-web-links.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@xterm/addon-webgl@0.18.0/lib/addon-webgl.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
-<script src="/reader.js"></script>
+<script src="/static/__NTMUX_ASSET_V__/vendor/xterm.js"></script>
+<script src="/static/__NTMUX_ASSET_V__/vendor/addon-fit.js"></script>
+<script src="/static/__NTMUX_ASSET_V__/vendor/addon-web-links.js"></script>
+<script src="/static/__NTMUX_ASSET_V__/vendor/addon-webgl.js"></script>
+<script src="/static/__NTMUX_ASSET_V__/reader.js"></script>
 <script>
 (() => {
+  const ASSET_BASE = '/static/__NTMUX_ASSET_V__/';
+  // KaTeX + marked are only needed by the preview drawer, so load them on first use.
+  let previewLibsPromise = null;
+  function loadPreviewLibs() {
+    if (window.katex && window.marked) return Promise.resolve();
+    if (previewLibsPromise) return previewLibsPromise;
+    const add = (tag, attrs) => new Promise((resolve, reject) => {
+      const el = Object.assign(document.createElement(tag), attrs);
+      el.onload = resolve;
+      el.onerror = () => reject(new Error(`failed to load ${attrs.src || attrs.href}`));
+      document.head.appendChild(el);
+    });
+    previewLibsPromise = Promise.all([
+      add('link', { rel: 'stylesheet', href: ASSET_BASE + 'vendor/katex.min.css' }),
+      add('script', { src: ASSET_BASE + 'vendor/katex.min.js' }),
+      add('script', { src: ASSET_BASE + 'vendor/marked.min.js' }),
+    ]).catch((err) => { previewLibsPromise = null; throw err; });
+    return previewLibsPromise;
+  }
+  async function renderReaderMarkup(text) {
+    try { await loadPreviewLibs(); } catch {}
+    return (typeof window.cacRenderReader === 'function')
+      ? window.cacRenderReader(text, { katex: window.katex, marked: window.marked })
+      : `<pre>${escHTML(text)}</pre>`;
+  }
+
   function makePane(idx) {
     return {
       idx,
@@ -1568,9 +1591,7 @@
       try {
         const res = await api(`/api/sessions/${encodeURIComponent(id)}/screen?lines=400&clean=1`);
         const raw = res.text || '';
-        const html = (typeof window.cacRenderReader === 'function')
-          ? window.cacRenderReader(raw, { katex: window.katex, marked: window.marked })
-          : `<pre>${escHTML(raw)}</pre>`;
+        const html = await renderReaderMarkup(raw);
         const atBottom = (body.scrollHeight - body.scrollTop - body.clientHeight) < 60;
         body.innerHTML = html;
         if (atBottom) body.scrollTop = body.scrollHeight;
@@ -1610,9 +1631,7 @@
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const txt = await res.text();
       if (ext === '.md' || ext === '.markdown') {
-        body.innerHTML = (typeof window.cacRenderReader === 'function')
-          ? window.cacRenderReader(txt, { katex: window.katex, marked: window.marked })
-          : `<pre>${escHTML(txt)}</pre>`;
+        body.innerHTML = await renderReaderMarkup(txt);
       } else if (ext === '.tex') {
         const pdfSibling = target.replace(/\.tex$/i, '.pdf');
         const hasPDF = state.previewFiles.some((f) => f.path === pdfSibling);
@@ -1652,17 +1671,17 @@
       gv.innerHTML = `<div style="grid-column:1/-1;text-align:center;color:var(--muted);padding:40px;">No matching sessions.</div>`;
       return;
     }
-    const screens = await Promise.all(ordered.map(async (s) => {
-      try {
-        const res = await api(`/api/sessions/${encodeURIComponent(s.id)}/screen?lines=25&clean=1`);
-        return [s.id, res.text || ''];
-      } catch {
-        return [s.id, (s.tail || []).join('\n')];
-      }
-    }));
-    const screenMap = Object.fromEntries(screens);
+    // One batched request for every card; the server reuses its snapshot captures.
+    const screenMap = Object.fromEntries(ordered.map((s) => [s.id, (s.tail || []).join('\n')]));
+    try {
+      const qs = new URLSearchParams({ lines: '25', clean: '1' });
+      ordered.forEach((s) => qs.append('id', s.id));
+      const res = await api(`/api/screens?${qs}`);
+      (res.screens || []).forEach((sc) => { if (!sc.error) screenMap[sc.id] = sc.text || ''; });
+    } catch {}
+    if (state.view !== 'grid') return;
 
-    gv.innerHTML = ordered.map((s) => `
+    const html = ordered.map((s) => `
       <div class="card ${s.status === 'waiting' ? 'waiting' : ''}">
         <div class="card-head" data-open="${escHTML(s.id)}">
           <span class="dot ${escHTML(s.status)}"></span>
@@ -1680,6 +1699,10 @@
         </div>
       </div>
     `).join('');
+    // Skip the DOM rebuild (and its scroll reset and reflow) when nothing changed.
+    if (html === state.gridHTML && gv.querySelector('.card')) return;
+    state.gridHTML = html;
+    gv.innerHTML = html;
 
     gv.querySelectorAll('.card-pre').forEach((pre) => { pre.scrollTop = pre.scrollHeight; });
     gv.querySelectorAll('[data-open]').forEach((el) => el.addEventListener('click', () => { setView('focus'); selectSessionInPane(0, el.dataset.open); }));

@@ -23,12 +23,6 @@ import (
 	"github.com/queelius/ntmux/internal/tmux"
 )
 
-//go:embed web/index.html
-var indexHTML []byte
-
-//go:embed web/reader.js
-var readerJS []byte
-
 const Version = "0.1.0"
 
 // Server serves the HTTP/JSON API, SSE event stream, WebSocket PTY bridge, and embedded Web UI.
@@ -38,17 +32,28 @@ type Server struct {
 	mux       *http.ServeMux
 	cookieKey []byte
 	limiter   *authLimiter
+	assets    *assetSet
 
-	refreshMu   sync.Mutex
-	snapMu      sync.RWMutex
-	snapAt      time.Time
-	snapPayload string
-	snapSig     string // payload signature excluding ticking idle_seconds so idle SSE pushes 0 bytes
+	refreshMu    sync.Mutex
+	snapMu       sync.RWMutex
+	snapAt       time.Time
+	snapPayload  string
+	snapSig      string         // payload signature excluding ticking idle_seconds so idle SSE pushes 0 bytes
+	snapSessions []tmux.Session // parsed form of snapPayload, for cheap per-session lookups
+
+	events *eventHub
+}
+
+const snapshotTTL = 2500 * time.Millisecond
+
+// snapshotFresh returns the cached snapshot if it is younger than snapshotTTL. Caller holds snapMu.
+func (s *Server) snapshotFresh() bool {
+	return s.snapPayload != "" && time.Since(s.snapAt) < snapshotTTL
 }
 
 func (s *Server) snapshotJSON(ctx context.Context) (payload string, sig string) {
 	s.snapMu.RLock()
-	if s.snapPayload != "" && time.Since(s.snapAt) < 2500*time.Millisecond {
+	if s.snapshotFresh() {
 		p, sg := s.snapPayload, s.snapSig
 		s.snapMu.RUnlock()
 		return p, sg
@@ -60,7 +65,7 @@ func (s *Server) snapshotJSON(ctx context.Context) (payload string, sig string) 
 	defer s.refreshMu.Unlock()
 
 	s.snapMu.RLock()
-	if s.snapPayload != "" && time.Since(s.snapAt) < 2500*time.Millisecond {
+	if s.snapshotFresh() {
 		p, sg := s.snapPayload, s.snapSig
 		s.snapMu.RUnlock()
 		return p, sg
@@ -93,21 +98,45 @@ func (s *Server) snapshotJSON(ctx context.Context) (payload string, sig string) 
 	s.snapMu.Lock()
 	s.snapPayload = p
 	s.snapSig = sg
+	s.snapSessions = nonNilS
 	s.snapAt = time.Now()
 	s.snapMu.Unlock()
 	return p, sg
 }
 
+// snapshotSession finds a session in the (refreshed-if-stale) all-hosts snapshot.
+func (s *Server) snapshotSession(ctx context.Context, ref tmux.SessionRef) (tmux.Session, bool) {
+	if p, _ := s.snapshotJSON(ctx); p == "" {
+		return tmux.Session{}, false
+	}
+	id := ref.String()
+	s.snapMu.RLock()
+	defer s.snapMu.RUnlock()
+	for _, sess := range s.snapSessions {
+		if sess.ID == id {
+			return sess, true
+		}
+	}
+	return tmux.Session{}, false
+}
+
 func New(cfg *config.Config, client *tmux.Client) *Server {
 	key := make([]byte, 32)
 	_, _ = rand.Read(key)
+	assets, err := loadAssets(webFS)
+	if err != nil {
+		// webFS is embedded at build time, so this only fails on a broken build.
+		panic("ntmux: loading embedded web assets: " + err.Error())
+	}
 	s := &Server{
+		assets:    assets,
 		Cfg:       cfg,
 		Client:    client,
 		mux:       http.NewServeMux(),
 		cookieKey: key,
 		limiter:   newAuthLimiter(10, 5*time.Minute),
 	}
+	s.events = newEventHub(s.pollSnapshot, sseEventInterval)
 	s.routes()
 	return s
 }
@@ -120,6 +149,7 @@ func (s *Server) routes() {
 	// Public shell, PWA manifest, login, and minimal health check
 	s.mux.HandleFunc("GET /", s.handleIndex)
 	s.mux.HandleFunc("GET /reader.js", s.handleReaderJS)
+	s.mux.HandleFunc("GET /static/{version}/{path...}", s.handleStatic)
 	s.mux.HandleFunc("GET /manifest.json", s.handleManifest)
 	s.mux.HandleFunc("GET /icon.svg", s.handleIconSVG)
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
@@ -134,6 +164,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/sessions", s.withAuth(s.handleCreateSession))
 	s.mux.HandleFunc("GET /api/sessions/{id}", s.withAuth(s.handleGetSession))
 	s.mux.HandleFunc("GET /api/sessions/{id}/screen", s.withAuth(s.handleScreen))
+	s.mux.HandleFunc("GET /api/screens", s.withAuth(s.handleScreens))
 	s.mux.HandleFunc("POST /api/sessions/{id}/send", s.withAuth(s.handleSend))
 	s.mux.HandleFunc("POST /api/sessions/{id}/wait", s.withAuth(s.handleWait))
 	s.mux.HandleFunc("POST /api/sessions/{id}/restart", s.withAuth(s.handleRestart))
@@ -193,22 +224,6 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r)
 	}
-}
-
-func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/" {
-		http.NotFound(w, r)
-		return
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write(indexHTML)
-}
-
-func (s *Server) handleReaderJS(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write(readerJS)
 }
 
 func (s *Server) handleManifest(w http.ResponseWriter, r *http.Request) {
@@ -385,37 +400,156 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"session": sess})
 }
 
-func (s *Server) handleScreen(w http.ResponseWriter, r *http.Request) {
-	ref := tmux.ParseRef(r.PathValue("id"))
-	lines := 100
-	if raw := r.URL.Query().Get("lines"); raw != "" {
+// screenParams are the shared query options of /screen and /screens.
+type screenParams struct {
+	lines int
+	ansi  bool
+	clean bool
+}
+
+func parseScreenParams(r *http.Request) screenParams {
+	q := r.URL.Query()
+	p := screenParams{lines: 100}
+	if raw := q.Get("lines"); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 5000 {
-			lines = n
+			p.lines = n
 		}
 	}
-	ansi := r.URL.Query().Get("ansi") == "1" || r.URL.Query().Get("ansi") == "true"
-	cleanMode := r.URL.Query().Get("clean") == "1" || r.URL.Query().Get("clean") == "true"
+	p.ansi = q.Get("ansi") == "1" || q.Get("ansi") == "true"
+	p.clean = q.Get("clean") == "1" || q.Get("clean") == "true"
+	if p.clean {
+		p.ansi = false
+	}
+	return p
+}
 
-	text, err := s.Client.CapturePane(r.Context(), ref, lines, ansi && !cleanMode)
+// lookupSession resolves a session's live state from the shared snapshot, falling back
+// to a direct single-host listing for sessions the snapshot has not seen yet.
+func (s *Server) lookupSession(ctx context.Context, ref tmux.SessionRef) (tmux.Session, bool) {
+	if sess, ok := s.snapshotSession(ctx, ref); ok {
+		return sess, true
+	}
+	if sess, err := s.Client.GetSession(ctx, ref); err == nil {
+		return *sess, true
+	}
+	return tmux.Session{}, false
+}
+
+// screenText returns the pane text. When sess is non-nil it may reuse the capture taken
+// for the session snapshot (at most snapshotTTL old) if that capture is still current
+// and deep enough; with a nil sess, or on a miss, it runs one live capture-pane.
+func (s *Server) screenText(ctx context.Context, ref tmux.SessionRef, sess *tmux.Session, p screenParams) (string, error) {
+	var text string
+	cached := false
+	if sess != nil && !p.ansi && p.lines <= tmux.ScreenCaptureLines {
+		if t, ok := s.Client.CachedScreen(*sess); ok {
+			text, cached = lastLines(t, p.lines+sess.Height), true
+		}
+	}
+	if !cached {
+		var err error
+		if text, err = s.Client.CapturePane(ctx, ref, p.lines, p.ansi); err != nil {
+			return "", err
+		}
+	}
+	if p.clean {
+		text = tmux.CleanTranscript(text)
+	}
+	return text, nil
+}
+
+// lastLines keeps at most the final n lines of s (capture-pane output ends in "\n").
+func lastLines(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	body := strings.TrimRight(s, "\n")
+	idx := len(body)
+	for i := 0; i < n; i++ {
+		j := strings.LastIndexByte(body[:idx], '\n')
+		if j < 0 {
+			return s
+		}
+		idx = j
+	}
+	return body[idx+1:] + "\n"
+}
+
+func (s *Server) handleScreen(w http.ResponseWriter, r *http.Request) {
+	ref := tmux.ParseRef(r.PathValue("id"))
+	p := parseScreenParams(r)
+
+	status := tmux.StatusIdle
+	if sess, ok := s.lookupSession(r.Context(), ref); ok {
+		status = sess.Status
+	}
+	// Always capture live here: API callers often send text and read the result at once.
+	text, err := s.screenText(r.Context(), ref, nil, p)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, err.Error())
 		return
 	}
-	if cleanMode {
-		text = tmux.CleanTranscript(text)
-	}
-	sess, _ := s.Client.GetSession(r.Context(), ref)
-	status := tmux.StatusIdle
-	if sess != nil {
-		status = sess.Status
-	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id":     ref.String(),
 		"status": status,
-		"lines":  lines,
-		"ansi":   ansi,
+		"lines":  p.lines,
+		"ansi":   p.ansi,
 		"text":   text,
 	})
+}
+
+// screenResult is one entry of the batched /api/screens response.
+type screenResult struct {
+	ID     string      `json:"id"`
+	Status tmux.Status `json:"status"`
+	Text   string      `json:"text"`
+	Error  string      `json:"error,omitempty"`
+}
+
+// maxBatchScreens bounds one /api/screens request.
+const maxBatchScreens = 200
+
+// handleScreens returns screens for many sessions in one request:
+// GET /api/screens?id=a&id=b@host&lines=25&clean=1
+func (s *Server) handleScreens(w http.ResponseWriter, r *http.Request) {
+	ids := r.URL.Query()["id"]
+	if len(ids) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "provide one or more 'id' query parameters")
+		return
+	}
+	if len(ids) > maxBatchScreens {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("at most %d ids per request", maxBatchScreens))
+		return
+	}
+	p := parseScreenParams(r)
+	// Refresh the snapshot once up front; its captures then serve most entries for free.
+	_, _ = s.snapshotJSON(r.Context())
+
+	results := make([]screenResult, len(ids))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	for i, id := range ids {
+		wg.Add(1)
+		go func(i int, id string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			ref := tmux.ParseRef(id)
+			res := screenResult{ID: ref.String(), Status: tmux.StatusIdle}
+			var sessPtr *tmux.Session
+			if sess, ok := s.snapshotSession(r.Context(), ref); ok {
+				res.Status, sessPtr = sess.Status, &sess
+			}
+			text, err := s.screenText(r.Context(), ref, sessPtr, p)
+			if err != nil {
+				res.Error = err.Error()
+			}
+			res.Text = text
+			results[i] = res
+		}(i, id)
+	}
+	wg.Wait()
+	writeJSON(w, http.StatusOK, map[string]any{"screens": results})
 }
 
 type sendReq struct {
@@ -656,6 +790,8 @@ func (s *Server) invalidateSnapshot() {
 	s.snapMu.Lock()
 	s.snapAt = time.Time{}
 	s.snapMu.Unlock()
+	// Push the change to live SSE clients now instead of on their next tick.
+	s.events.kick()
 }
 
 func (s *Server) handleNewWindow(w http.ResponseWriter, r *http.Request) {
@@ -1112,49 +1248,6 @@ func (s *Server) handleUnpinDir(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeJSONError(w, http.StatusInternalServerError, "streaming unsupported")
-		return
-	}
-
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
-
-	sendSnapshot := func(lastSig string) string {
-		payload, sig := s.snapshotJSON(r.Context())
-		if payload == "" {
-			return lastSig
-		}
-		if sig != lastSig {
-			_, _ = fmt.Fprintf(w, "event: sessions\ndata: %s\n\n", payload)
-			flusher.Flush()
-		}
-		return sig
-	}
-
-	last := sendSnapshot("")
-	pollTick := time.NewTicker(3 * time.Second)
-	keepaliveTick := time.NewTicker(30 * time.Second)
-	defer pollTick.Stop()
-	defer keepaliveTick.Stop()
-
-	for {
-		select {
-		case <-r.Context().Done():
-			return
-		case <-pollTick.C:
-			last = sendSnapshot(last)
-		case <-keepaliveTick.C:
-			_, _ = fmt.Fprintf(w, ": keepalive\n\n")
-			flusher.Flush()
-		}
-	}
-}
-
 func (s *Server) handleLLMsTxt(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	base := "http://" + r.Host
@@ -1199,6 +1292,11 @@ GET    %s/api/sessions/{id}
 
 GET    %s/api/sessions/{id}/screen[?lines=100&ansi=0&clean=0]
        -> {id, status, lines, ansi, text}
+       Notes: always a live capture, so it is safe to read right after /send.
+
+GET    %s/api/screens?id=<id>&id=<id>[&lines=25&ansi=0&clean=0]
+       -> {screens: [{id, status, text, error?}]}   (same order as the ids; up to 200 ids)
+       Notes: one request for many panes; may reuse captures up to ~2.5s old.
 
 POST   %s/api/sessions/{id}/send
        Body: {"text": "run pytest", "enter": true}  OR  {"keys": ["C-c"]}
@@ -1249,7 +1347,7 @@ WS     %s/ws/sessions/{id}[?cols=120&rows=36]
 		base, base, base, base, base, base, base, base, base,
 		base, base, base, base, base, base, base,
 		base, base, base, base, base, base, base, base,
-		base, base, base, base, base, base, base,
+		base, base, base, base, base, base, base, base,
 		strings.Replace(base, "http", "ws", 1),
 	)
 }

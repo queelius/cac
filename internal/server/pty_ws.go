@@ -25,7 +25,8 @@ func (s *Server) handleWSAttach(w http.ResponseWriter, r *http.Request) {
 	ref := tmux.ParseRef(id)
 
 	// Verify session exists before upgrading so callers get a clear 404 on bad IDs.
-	if _, err := s.Client.GetSession(r.Context(), ref); err != nil {
+	// has-session is one cheap tmux call; GetSession would list and capture every pane.
+	if err := s.Client.HasSession(r.Context(), ref); err != nil {
 		writeJSONError(w, http.StatusNotFound, err.Error())
 		return
 	}

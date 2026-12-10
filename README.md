@@ -50,6 +50,7 @@ Makefile service controls: `make start`, `make stop`, `make restart`, `make stat
 | `GET /api/sessions` | List local + SSH sessions (with status, windows, panes, project, tags, remote URL, clean tail) |
 | `POST /api/sessions` | Create session `{preset, name, cwd, cmd, host, note}` |
 | `GET /api/sessions/{id}/screen?lines=100&clean=0` | Read pane output (`clean=1` strips ANSI & TUI chrome) |
+| `GET /api/screens?id=a&id=b@host&lines=25&clean=1` | Read many panes in one request (used by the Fleet Grid) |
 | `POST /api/sessions/{id}/send` | Safely paste `{text, enter}` or send `{keys: ["C-c"]}` |
 | `POST /api/sessions/{id}/wait` | Long-poll until `{for: ["idle","waiting","exited"], timeout_sec}` |
 | `POST /api/sessions/{id}/windows` | Create native tmux window `{name, cwd, cmd}` |

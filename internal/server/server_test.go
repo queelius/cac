@@ -605,3 +605,130 @@ func TestPinnedDirsAPIAndMissingDetection(t *testing.T) {
 		t.Fatalf("expected 200 deleting pinned dir, got %d", delResp.StatusCode)
 	}
 }
+
+func TestBatchScreensAttachCheckAndInstantSSEPush(t *testing.T) {
+	ts, _ := setupTestServer(t, "")
+
+	post := func(path, body string) *http.Response {
+		t.Helper()
+		res, err := http.Post(ts.URL+path, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		return res
+	}
+	for _, name := range []string{"scr-one", "scr-two"} {
+		if res := post("/api/sessions", fmt.Sprintf(`{"name":%q,"cmd":["/bin/sh"],"cwd":%q}`, name, t.TempDir())); res.StatusCode != http.StatusCreated {
+			t.Fatalf("create %s: %d", name, res.StatusCode)
+		}
+	}
+	post("/api/sessions/scr-one/send", `{"text":"echo BATCH_SCREEN_MARKER","enter":true}`)
+
+	// Batched screens: order preserved, per-id errors, marker visible.
+	type screens struct {
+		Screens []screenResult `json:"screens"`
+	}
+	var got screens
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		res, err := http.Get(ts.URL + "/api/screens?id=scr-one&id=scr-two&id=no-such-session&lines=25&clean=1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = screens{}
+		_ = json.NewDecoder(res.Body).Decode(&got)
+		res.Body.Close()
+		if len(got.Screens) == 3 && strings.Contains(got.Screens[0].Text, "BATCH_SCREEN_MARKER") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("marker never appeared in batched screens: %+v", got)
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	if got.Screens[0].ID != "scr-one" || got.Screens[1].ID != "scr-two" || got.Screens[2].ID != "no-such-session" {
+		t.Fatalf("batched screens out of order: %+v", got.Screens)
+	}
+	if got.Screens[0].Error != "" || got.Screens[1].Error != "" {
+		t.Fatalf("unexpected errors: %+v", got.Screens)
+	}
+	if got.Screens[2].Error == "" {
+		t.Fatal("expected an error for a missing session")
+	}
+
+	res, err := http.Get(ts.URL + "/api/screens")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 without ids, got %d", res.StatusCode)
+	}
+
+	// Single-screen endpoint still reports status and text.
+	res, err = http.Get(ts.URL + "/api/sessions/scr-one/screen?lines=25")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var one map[string]any
+	_ = json.NewDecoder(res.Body).Decode(&one)
+	res.Body.Close()
+	if res.StatusCode != 200 || !strings.Contains(fmt.Sprint(one["text"]), "BATCH_SCREEN_MARKER") || one["status"] == "" {
+		t.Fatalf("single screen: %d %v", res.StatusCode, one)
+	}
+
+	// Attach pre-check uses an exact name: "scr" must not prefix-match "scr-one".
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/sessions/scr"
+	if _, resp, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Origin": {ts.URL}}); err == nil {
+		t.Fatal("expected attach to a prefix-only name to fail")
+	} else if resp == nil || resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for prefix-only name, got %v", resp)
+	}
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(ts.URL, "http")+"/ws/sessions/scr-one", http.Header{"Origin": {ts.URL}})
+	if err != nil {
+		t.Fatalf("attach to existing session failed: %v", err)
+	}
+	conn.Close()
+
+	// SSE: a mutation is pushed right away, well before the 3s poll tick.
+	sse, err := http.Get(ts.URL + "/api/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sse.Body.Close()
+	events := make(chan string, 8)
+	go func() {
+		sc := bufio.NewScanner(sse.Body)
+		sc.Buffer(make([]byte, 1<<20), 1<<20)
+		for sc.Scan() {
+			if line := sc.Text(); strings.HasPrefix(line, "data: ") {
+				events <- line
+			}
+		}
+		close(events)
+	}()
+	select {
+	case <-events:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no initial SSE snapshot")
+	}
+	start := time.Now()
+	post("/api/sessions/scr-two/pin", `{"pinned":true}`)
+	for {
+		select {
+		case ev, ok := <-events:
+			if !ok {
+				t.Fatal("SSE stream closed")
+			}
+			if strings.Contains(ev, `"pinned":true`) {
+				if d := time.Since(start); d > 2*time.Second {
+					t.Fatalf("pin pushed after %v; expected an immediate push", d)
+				}
+				return
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("pin change was not pushed over SSE within 2s")
+		}
+	}
+}

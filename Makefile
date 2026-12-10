@@ -2,7 +2,7 @@ PREFIX ?= $(HOME)/.local/bin
 UNIT_DIR ?= $(HOME)/.config/systemd/user
 SERVICE := ntmux.service
 
-.PHONY: build test test-race install clean service-install service-uninstall start stop restart status logs
+.PHONY: build test test-race install clean service-install service-uninstall start stop restart status logs vendor-web
 
 build:
 	go build -o ntmux ./cmd/ntmux
@@ -12,6 +12,10 @@ test:
 
 test-race:
 	go test -v -race -cover ./...
+
+# Re-download the pinned frontend libraries embedded in the binary (see scripts/vendor-web.sh).
+vendor-web:
+	./scripts/vendor-web.sh
 
 install: build
 	mkdir -p $(PREFIX)

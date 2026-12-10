@@ -155,9 +155,20 @@ type NewOptions struct {
 type screenCacheEntry struct {
 	paneID       string
 	lastActivity int64
+	capturedAt   int64 // unix second the capture started
 	dead         bool
 	screen       string
 	tail         []string
+}
+
+// validFor reports whether this capture still shows s's active pane. tmux activity
+// timestamps have 1s resolution, so a capture started in the same second as the last
+// activity may have missed later output in that second and is never trusted.
+func (ce screenCacheEntry) validFor(s Session) bool {
+	return ce.paneID == s.PaneID &&
+		ce.lastActivity == s.LastActivityAt &&
+		ce.dead == s.Dead &&
+		ce.capturedAt > ce.lastActivity
 }
 
 // Client provides structured operations over local and SSH-federated tmux servers.
@@ -233,6 +244,7 @@ func (c *Client) ListSessions(ctx context.Context, host string, includeScreen bo
 		"#{@ntmux_remote_url}",    // 23
 		"#{pane_width}",           // 24
 		"#{pane_height}",          // 25
+		"#{window_activity}",      // 26: updated on pane output even when detached (session_activity is not)
 	}, fieldSep)
 
 	stdout, stderr, err := c.Runner.Run(ctx, host, nil, "list-panes", "-a", "-F", format)
@@ -265,7 +277,7 @@ func (c *Client) ListSessions(ctx context.Context, host string, includeScreen bo
 			continue
 		}
 		parts := strings.Split(line, fieldSep)
-		if len(parts) < 26 {
+		if len(parts) < 27 {
 			continue
 		}
 
@@ -295,6 +307,11 @@ func (c *Client) ListSessions(ctx context.Context, host string, includeScreen bo
 		remoteURL := strings.TrimSpace(parts[23])
 		width, _ := strconv.Atoi(parts[24])
 		height, _ := strconv.Atoi(parts[25])
+		if winActivity, _ := strconv.ParseInt(parts[26], 10, 64); winActivity > activity {
+			// Output in a detached session moves only window_activity, so the session's
+			// real last activity is the newest of the two.
+			activity = winActivity
+		}
 
 		pane := Pane{
 			ID:       paneID,
@@ -350,6 +367,13 @@ func (c *Client) ListSessions(ctx context.Context, host string, includeScreen bo
 			b.windows[winIdx] = w
 		}
 		w.Panes = append(w.Panes, pane)
+		if activity > b.sess.LastActivityAt {
+			b.sess.LastActivityAt = activity
+			b.sess.IdleSeconds = 0
+			if nowSec >= activity {
+				b.sess.IdleSeconds = nowSec - activity
+			}
+		}
 
 		// Populate session's active pane summary from the active window's active pane (or first pane fallback).
 		if (!b.hasPrimary) || (winActive && paneActive) {
@@ -443,10 +467,7 @@ func (c *Client) ListSessions(ctx context.Context, host string, includeScreen bo
 					)
 					c.screenMu.Lock()
 					if c.screenCache != nil {
-						if ce, ok := c.screenCache[cacheKey]; ok &&
-							ce.paneID == sessions[idx].PaneID &&
-							ce.lastActivity == sessions[idx].LastActivityAt &&
-							ce.dead == sessions[idx].Dead {
+						if ce, ok := c.screenCache[cacheKey]; ok && ce.validFor(sessions[idx]) {
 							screen = ce.screen
 							tail = ce.tail
 							hit = true
@@ -458,7 +479,8 @@ func (c *Client) ListSessions(ctx context.Context, host string, includeScreen bo
 						sessions[idx].Status = ClassifyStatus(sessions[idx].Dead, hi.status, hi.ts, sessions[idx].LastActivityAt, screen, now)
 						sessions[idx].Tail = tail
 					} else {
-						captured, err := c.CapturePane(ctx, ref, 60, false)
+						capturedAt := c.Now().Unix()
+						captured, err := c.CapturePane(ctx, ref, ScreenCaptureLines, false)
 						if err == nil {
 							tail = TailPreview(captured, 4)
 							sessions[idx].Status = ClassifyStatus(sessions[idx].Dead, hi.status, hi.ts, sessions[idx].LastActivityAt, captured, now)
@@ -470,6 +492,7 @@ func (c *Client) ListSessions(ctx context.Context, host string, includeScreen bo
 							c.screenCache[cacheKey] = screenCacheEntry{
 								paneID:       sessions[idx].PaneID,
 								lastActivity: sessions[idx].LastActivityAt,
+								capturedAt:   capturedAt,
 								dead:         sessions[idx].Dead,
 								screen:       captured,
 								tail:         tail,
@@ -727,6 +750,33 @@ func (c *Client) KillPane(ctx context.Context, ref SessionRef, paneID string) er
 	}
 	return nil
 }
+
+// HasSession reports whether a session with exactly this name exists, using a
+// single cheap `tmux has-session` call (no pane listing, captures, or git probes).
+func (c *Client) HasSession(ctx context.Context, ref SessionRef) error {
+	ref = ref.Normalized()
+	// "=" forces an exact name match instead of tmux's default prefix matching.
+	if _, stderr, err := c.Runner.Run(ctx, ref.Host, nil, "has-session", "-t", "="+ref.Name); err != nil {
+		return fmt.Errorf("session %q not found: %w (%s)", ref.String(), err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// CachedScreen returns the plain-text capture taken while listing sessions, if it is
+// still current for the session's active pane, activity timestamp, and dead flag.
+// It never runs tmux, so callers can fall back to CapturePane on a miss.
+func (c *Client) CachedScreen(s Session) (string, bool) {
+	c.screenMu.Lock()
+	defer c.screenMu.Unlock()
+	ce, ok := c.screenCache[s.Host+"\x00"+s.Name]
+	if !ok || !ce.validFor(s) {
+		return "", false
+	}
+	return ce.screen, true
+}
+
+// ScreenCaptureLines is the scrollback depth captured for each session during listing.
+const ScreenCaptureLines = 60
 
 // CapturePane reads recent lines from the session's active pane.
 func (c *Client) CapturePane(ctx context.Context, ref SessionRef, lines int, ansi bool) (string, error) {
