@@ -841,6 +841,11 @@
     return String(s || '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
   }
 
+  // Detected "remote" links come from text printed in a pane: only plain http(s) may become a link.
+  function isHttpURL(u) {
+    return typeof u === 'string' && /^https?:\/\/[^\s"'<>`]+$/i.test(u);
+  }
+
   function shortPath(p) {
     if (!p) return '';
     const parts = p.split('/').filter(Boolean);
@@ -1050,7 +1055,7 @@
     const selCls = s.id === selectedId() ? 'selected' : ((s.id === primaryId || s.id === secondaryId) ? 'secondary' : '');
     const waitCls = s.status === 'waiting' ? 'waiting' : '';
     const hostTag = s.host !== 'local' ? `<span class="s-tag remote">@${escHTML(s.host)}</span>` : '';
-    const remoteIcon = s.remote_url ? `<span title="Remote URL detected" style="color:var(--working);font-size:11px;">↗</span>` : '';
+    const remoteIcon = isHttpURL(s.remote_url) ? `<span title="Remote URL detected" style="color:var(--working);font-size:11px;">↗</span>` : '';
     const tail = (s.tail && s.tail.length) ? s.tail[s.tail.length - 1] : '';
     const branch = s.git_branch ? `⎇ ${escHTML(s.git_branch)}` : '';
     const pinCls = s.pinned ? 'pinned' : '';
@@ -1219,8 +1224,9 @@
     $('activeAgent').textContent = s.agent || s.command;
 
     const remEl = $('activeRemote');
-    if (s.remote_url) {
+    if (isHttpURL(s.remote_url)) {
       remEl.href = s.remote_url;
+      remEl.title = 'Open detected remote-control URL: ' + s.remote_url;
       remEl.style.display = 'inline-block';
     } else {
       remEl.style.display = 'none';
@@ -1917,7 +1923,7 @@
       byStatus[s.status] = (byStatus[s.status] || 0) + 1;
       byProject[s.project || 'other'] = (byProject[s.project || 'other'] || 0) + 1;
       hosts.add(s.host || 'local');
-      if (s.remote_url) remotes.push(s);
+      if (isHttpURL(s.remote_url)) remotes.push(s);
     }
 
     const rank = { waiting: 0, working: 1, idle: 2, exited: 3 };
@@ -1959,7 +1965,7 @@
         <div class="dash-box"><h3>By Project</h3>${projRows}</div>
         <div class="dash-box">
           <h3>Remote Control URLs</h3>
-          ${remotes.length ? remotes.map((s) => `<div class="bar-row"><span>${escHTML(s.id)}</span><a class="remote-link" href="${escHTML(s.remote_url)}" target="_blank" rel="noopener">↗ Open</a></div>`).join('') : '<span style="color:var(--muted);">None detected.</span>'}
+          ${remotes.length ? remotes.map((s) => `<div class="bar-row"><span>${escHTML(s.id)}</span><a class="remote-link" href="${escHTML(s.remote_url)}" title="${escHTML(s.remote_url)}" target="_blank" rel="noopener noreferrer">↗ Open</a></div>`).join('') : '<span style="color:var(--muted);">None detected.</span>'}
         </div>
       </div>
     `;
