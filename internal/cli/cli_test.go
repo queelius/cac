@@ -88,3 +88,54 @@ func TestVersionReflectsServerVersion(t *testing.T) {
 		}
 	}
 }
+
+func TestServeFailClosedHTTPS(t *testing.T) {
+	strongToken := "0123456789abcdef0123456789abcdef"
+
+	parse := func(args ...string) (int, string) {
+		var outBuf, errBuf bytes.Buffer
+		app := &App{
+			Cfg: config.Default(),
+			Out: &outBuf,
+			Err: &errBuf,
+		}
+		_, code := app.parseAndValidateServe(args)
+		return code, errBuf.String()
+	}
+
+	// Loopback without token and without TLS is allowed (zero-friction local/proxy bind).
+	if code, errOut := parse("--listen", "127.0.0.1:7682"); code != 0 {
+		t.Fatalf("expected loopback without token/TLS to succeed, got code=%d err=%q", code, errOut)
+	}
+
+	// Non-loopback with token but no TLS is refused via both parseAndValidateServe and Dispatch.
+	{
+		var outBuf, errBuf bytes.Buffer
+		app := &App{Cfg: config.Default(), Out: &outBuf, Err: &errBuf}
+		code := app.Dispatch(context.Background(), []string{"serve", "--listen", "0.0.0.0:7682", "--token", strongToken})
+		errOut := errBuf.String()
+		if code != 2 || !strings.Contains(errOut, "REFUSING") || !strings.Contains(errOut, "--tls-cert") || !strings.Contains(errOut, "--insecure-http") {
+			t.Fatalf("expected non-loopback plaintext HTTP refusal with remediation paths, got code=%d err=%q", code, errOut)
+		}
+	}
+
+	// Non-loopback with --insecure-no-auth alone still refuses plaintext HTTP.
+	if code, errOut := parse("--listen", "0.0.0.0:7682", "--insecure-no-auth"); code != 2 || !strings.Contains(errOut, "--insecure-http") {
+		t.Fatalf("expected --insecure-no-auth alone to still require TLS or --insecure-http, got code=%d err=%q", code, errOut)
+	}
+
+	// Non-loopback with token + --insecure-http is allowed.
+	if code, errOut := parse("--listen", "0.0.0.0:7682", "--token", strongToken, "--insecure-http"); code != 0 {
+		t.Fatalf("expected non-loopback with token + --insecure-http to succeed, got code=%d err=%q", code, errOut)
+	}
+
+	// Non-loopback with token + TLS cert & key is allowed.
+	if code, errOut := parse("--listen", "0.0.0.0:7682", "--token", strongToken, "--tls-cert", "/tmp/c.pem", "--tls-key", "/tmp/k.pem"); code != 0 {
+		t.Fatalf("expected non-loopback with token + TLS to succeed, got code=%d err=%q", code, errOut)
+	}
+
+	// Partial TLS config is refused even on loopback.
+	if code, errOut := parse("--listen", "127.0.0.1:7682", "--tls-cert", "/tmp/c.pem"); code != 2 || !strings.Contains(errOut, "both --tls-cert and --tls-key") {
+		t.Fatalf("expected partial TLS refusal, got code=%d err=%q", code, errOut)
+	}
+}

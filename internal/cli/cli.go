@@ -119,7 +119,37 @@ func (a *App) Dispatch(ctx context.Context, args []string) int {
 	}
 }
 
-func (a *App) cmdServe(ctx context.Context, args []string) int {
+type serveOptions struct {
+	allowOtherUsers bool
+	insecureNoAuth  bool
+	insecureHTTP    bool
+}
+
+func validateServeBind(cfg *config.Config, insecureNoAuth, insecureHTTP bool) error {
+	if !server.IsLoopbackListen(cfg.Listen) && cfg.Token == "" && !insecureNoAuth {
+		return fmt.Errorf(
+			"ntmux serve: REFUSING to bind non-loopback address %q without a token.\n"+
+				"  Generate one with `ntmux token` and pass --token / --token-file / NTMUX_TOKEN / token in config.toml.\n"+
+				"  (Or pass --insecure-no-auth only on an isolated private network.)",
+			cfg.Listen,
+		)
+	}
+	if (cfg.TLSCert != "") != (cfg.TLSKey != "") {
+		return errors.New("ntmux serve: both --tls-cert and --tls-key must be set together")
+	}
+	if !server.IsLoopbackListen(cfg.Listen) && cfg.TLSCert == "" && cfg.TLSKey == "" && !insecureHTTP {
+		return fmt.Errorf(
+			"ntmux serve: REFUSING to bind non-loopback address %q without TLS (plaintext HTTP).\n"+
+				"  Pass --tls-cert and --tls-key for direct HTTPS,\n"+
+				"  or bind 127.0.0.1:7682 behind Tailscale Serve / Caddy / nginx / Cloudflare Tunnel (--trust-proxy),\n"+
+				"  or pass --insecure-http explicitly only on a trusted private/WireGuard network.",
+			cfg.Listen,
+		)
+	}
+	return nil
+}
+
+func (a *App) parseAndValidateServe(args []string) (serveOptions, int) {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(a.Err)
 	listen := fs.String("listen", a.Cfg.Listen, "address to bind (e.g. 127.0.0.1:7682 or 0.0.0.0:7682)")
@@ -130,8 +160,9 @@ func (a *App) cmdServe(ctx context.Context, args []string) int {
 	trustProxy := fs.Bool("trust-proxy", a.Cfg.TrustProxy, "trust X-Forwarded-For / X-Forwarded-Proto from reverse proxy")
 	allowOtherUsers := fs.Bool("allow-other-local-users", a.Cfg.AllowOtherLocalUsers, "without a token, also answer other accounts on this machine (default: only your own)")
 	insecureNoAuth := fs.Bool("insecure-no-auth", false, "explicitly allow binding non-loopback without auth (NOT recommended)")
+	insecureHTTP := fs.Bool("insecure-http", false, "explicitly allow binding non-loopback over plaintext HTTP without TLS (NOT recommended)")
 	if err := fs.Parse(args); err != nil {
-		return 2
+		return serveOptions{}, 2
 	}
 
 	a.Cfg.Listen = *listen
@@ -144,7 +175,7 @@ func (a *App) cmdServe(ctx context.Context, args []string) int {
 		tok, warn, err := config.ReadTokenFile(*tokenFile)
 		if err != nil {
 			fmt.Fprintf(a.Err, "ntmux serve: --token-file: %v\n", err)
-			return 2
+			return serveOptions{}, 2
 		}
 		a.Cfg.Token = tok
 		if warn != "" {
@@ -157,24 +188,29 @@ func (a *App) cmdServe(ctx context.Context, args []string) int {
 	if n := len(a.Cfg.Token); n > 0 && n < 16 {
 		fmt.Fprintf(a.Err, "ntmux serve: WARNING: the token is only %d characters long; generate a strong one with `ntmux token`.\n", n)
 	}
-	// The token has been read. Drop it from our environment so that the shells and programs
-	// started under tmux, and every attach child, do not inherit it.
-	_ = os.Unsetenv("NTMUX_TOKEN")
 	a.Cfg.TLSCert = *tlsCert
 	a.Cfg.TLSKey = *tlsKey
 	a.Cfg.TrustProxy = *trustProxy
 
-	// Fail closed: refuse to expose an unauthenticated shell on a non-loopback interface.
-	if !server.IsLoopbackListen(a.Cfg.Listen) && a.Cfg.Token == "" && !*insecureNoAuth {
-		fmt.Fprintf(a.Err, "ntmux serve: REFUSING to bind non-loopback address %q without a token.\n", a.Cfg.Listen)
-		fmt.Fprintln(a.Err, "  Generate one with `ntmux token` and pass --token / NTMUX_TOKEN / token in config.toml.")
-		fmt.Fprintln(a.Err, "  (Or pass --insecure-no-auth only on an isolated private network.)")
-		return 2
+	if err := validateServeBind(a.Cfg, *insecureNoAuth, *insecureHTTP); err != nil {
+		fmt.Fprintln(a.Err, err)
+		return serveOptions{}, 2
 	}
-	if (a.Cfg.TLSCert != "") != (a.Cfg.TLSKey != "") {
-		fmt.Fprintln(a.Err, "ntmux serve: both --tls-cert and --tls-key must be set together")
-		return 2
+	return serveOptions{
+		allowOtherUsers: *allowOtherUsers,
+		insecureNoAuth:  *insecureNoAuth,
+		insecureHTTP:    *insecureHTTP,
+	}, 0
+}
+
+func (a *App) cmdServe(ctx context.Context, args []string) int {
+	opts, code := a.parseAndValidateServe(args)
+	if code != 0 {
+		return code
 	}
+	// The token has been read. Drop it from our environment so that the shells and programs
+	// started under tmux, and every attach child, do not inherit it.
+	_ = os.Unsetenv("NTMUX_TOKEN")
 
 	_, _ = a.Client.EnsureTmuxConf()
 
@@ -182,7 +218,7 @@ func (a *App) cmdServe(ctx context.Context, args []string) int {
 	localAccess := ""
 	if a.Cfg.Token == "" && server.IsLoopbackListen(a.Cfg.Listen) {
 		switch {
-		case *allowOtherUsers:
+		case opts.allowOtherUsers:
 			localAccess = "NONE. Every account on this machine can use these shells (allow_other_local_users)"
 		case srv.EnableSameUserOnly():
 			localAccess = "no token; only your own account on this machine is answered"
