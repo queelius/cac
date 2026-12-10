@@ -38,19 +38,20 @@ type CompilerConfig struct {
 // UIConfig sets server-wide Web UI defaults. Individual browsers can still override
 // any setting locally via the Customize (⚙) popover.
 type UIConfig struct {
-	Theme           string `toml:"theme" json:"theme"`
-	FontSize        int    `toml:"font_size" json:"font_size"`
-	SortBy          string `toml:"sort_by" json:"sort_by"`
-	GroupBy         string `toml:"group_by" json:"group_by"`
-	AutoCompile     bool   `toml:"auto_compile" json:"auto_compile"`
-	Composer        bool   `toml:"composer" json:"composer"`
-	TmuxButtons     bool   `toml:"tmux_buttons" json:"tmux_buttons"`
-	MetaButtons     bool   `toml:"meta_buttons" json:"meta_buttons"`
-	UtilButtons     bool   `toml:"util_buttons" json:"util_buttons"`
-	QuickKeys       bool   `toml:"quick_keys" json:"quick_keys"`
-	StatusCounts    bool   `toml:"status_counts" json:"status_counts"`
-	Dashboard       bool   `toml:"dashboard" json:"dashboard"`
-	SidebarControls bool   `toml:"sidebar_controls" json:"sidebar_controls"`
+	Theme              string `toml:"theme" json:"theme"`
+	FontSize           int    `toml:"font_size" json:"font_size"`
+	SortBy             string `toml:"sort_by" json:"sort_by"`
+	GroupBy            string `toml:"group_by" json:"group_by"`
+	ConfirmDestructive bool   `toml:"confirm_destructive" json:"confirm_destructive"`
+	AutoCompile        bool   `toml:"auto_compile" json:"auto_compile"`
+	Composer           bool   `toml:"composer" json:"composer"`
+	TmuxButtons        bool   `toml:"tmux_buttons" json:"tmux_buttons"`
+	MetaButtons        bool   `toml:"meta_buttons" json:"meta_buttons"`
+	UtilButtons        bool   `toml:"util_buttons" json:"util_buttons"`
+	QuickKeys          bool   `toml:"quick_keys" json:"quick_keys"`
+	StatusCounts       bool   `toml:"status_counts" json:"status_counts"`
+	Dashboard          bool   `toml:"dashboard" json:"dashboard"`
+	SidebarControls    bool   `toml:"sidebar_controls" json:"sidebar_controls"`
 }
 
 // Config holds the runtime configuration for ntmux.
@@ -100,10 +101,11 @@ func Default() *Config {
 		Socket: "default",
 		Listen: "127.0.0.1:7682",
 		UI: UIConfig{
-			Theme:    "gruvbox-dark",
-			FontSize: 13,
-			SortBy:   "name",
-			GroupBy:  "flat",
+			Theme:              "gruvbox-dark",
+			FontSize:           13,
+			SortBy:             "name",
+			GroupBy:            "flat",
+			ConfirmDestructive: true,
 		},
 		Presets: map[string]Preset{
 			"claude": {
@@ -358,8 +360,9 @@ description = "Antigravity CLI agent"
 # theme = "gruvbox-dark"
 # font_size = 13
 # sort_by = "name"          # name | recent | status | created
-# group_by = "flat"         # flat | project | tag
-# auto_compile = false      # auto-compile .tex/.typ/.dot on save in Preview
+# group_by = "flat"           # flat | project
+# confirm_destructive = true  # prompt before Kill, Respawn, or closing windows/panes
+# auto_compile = false        # auto-compile .tex/.typ/.dot on save in Preview
 # composer = false          # prompt composer dock below terminal
 # tmux_buttons = false      # +Win, Pane ⬌, Pane ⬍ in terminal bar
 # meta_buttons = false      # Pin Dir, Tags, Project, Note, Rename in terminal bar

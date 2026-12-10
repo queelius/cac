@@ -11,6 +11,9 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Socket != "default" {
 		t.Fatalf("expected default socket 'default', got %q", cfg.Socket)
 	}
+	if !cfg.UI.ConfirmDestructive {
+		t.Fatal("expected ConfirmDestructive to default to true")
+	}
 	for _, preset := range []string{"claude", "codex", "agy", "shell"} {
 		if _, ok := cfg.Presets[preset]; !ok {
 			t.Fatalf("missing default preset %q", preset)
@@ -79,6 +82,7 @@ theme = "nord"
 font_size = 15
 sort_by = "recent"
 group_by = "project"
+confirm_destructive = false
 auto_compile = true
 composer = true
 tmux_buttons = true
@@ -104,7 +108,7 @@ cmd = ["cc", "-Wall", "-fsyntax-only", "{file}"]
 	if cfg.UI.Theme != "nord" || cfg.UI.FontSize != 15 || cfg.UI.SortBy != "recent" || cfg.UI.GroupBy != "project" {
 		t.Fatalf("unexpected UI config: %+v", cfg.UI)
 	}
-	if !cfg.UI.AutoCompile || !cfg.UI.Composer || !cfg.UI.TmuxButtons || cfg.UI.QuickKeys {
+	if cfg.UI.ConfirmDestructive || !cfg.UI.AutoCompile || !cfg.UI.Composer || !cfg.UI.TmuxButtons || cfg.UI.QuickKeys {
 		t.Fatalf("unexpected UI toggles: %+v", cfg.UI)
 	}
 	tex, ok := cfg.CompilerFor(".TEX")

@@ -1330,7 +1330,7 @@
         wb.querySelectorAll('[data-kill-win]').forEach((btn) => {
           btn.addEventListener('click', async (e) => {
             e.stopPropagation();
-            if (!confirm(`Close tmux window ${btn.dataset.killWin}?`)) return;
+            if (!confirmDestructive(`Close tmux window ${btn.dataset.killWin}?`)) return;
             try {
               await api(`/api/sessions/${encodeURIComponent(s.id)}/windows/${btn.dataset.killWin}`, { method: 'DELETE' });
               await refreshSessions();
@@ -1349,7 +1349,7 @@
         wb.querySelectorAll('[data-kill-pane]').forEach((btn) => {
           btn.addEventListener('click', async (e) => {
             e.stopPropagation();
-            if (!confirm(`Close tmux pane ${btn.dataset.killPane}?`)) return;
+            if (!confirmDestructive(`Close tmux pane ${btn.dataset.killPane}?`)) return;
             try {
               await api(`/api/sessions/${encodeURIComponent(s.id)}/panes/${encodeURIComponent(btn.dataset.killPane)}`, { method: 'DELETE' });
               await refreshSessions();
@@ -1974,7 +1974,7 @@
       showToast(`Sent Ctrl-C to ${el.dataset.cc}`);
     }));
     gv.querySelectorAll('[data-kill]').forEach((el) => el.addEventListener('click', async () => {
-      if (!confirm(`Kill session ${el.dataset.kill}?`)) return;
+      if (!confirmDestructive(`Kill session ${el.dataset.kill}?`)) return;
       await api(`/api/sessions/${encodeURIComponent(el.dataset.kill)}`, { method: 'DELETE' });
       refreshSessions();
     }));
@@ -2510,7 +2510,8 @@
 
   // Structured UI customization: server [ui] defaults from config.toml, overridden per device in localStorage.
   const UI_PREF_SCHEMA = [
-    { key: 'composer',        cfg: 'composer',         label: 'Prompt composer',          desc: 'Multi-line input & image bar below terminal', defaultVal: false },
+    { key: 'confirmDestructive', cfg: 'confirm_destructive', label: 'Confirm before killing',   desc: 'Prompt before Kill, Respawn, or closing windows/panes', defaultVal: true },
+    { key: 'composer',           cfg: 'composer',            label: 'Prompt composer',          desc: 'Multi-line input & image bar below terminal', defaultVal: false },
     { key: 'tmuxButtons',     cfg: 'tmux_buttons',     label: 'Tmux window & split bar',  desc: '+Win, Pane ⬌, Pane ⬍ in terminal header',     defaultVal: false },
     { key: 'metaButtons',     cfg: 'meta_buttons',     label: 'Session metadata buttons', desc: 'Pin Dir, Tags, Project, Note, Rename',        defaultVal: false },
     { key: 'utilButtons',     cfg: 'util_buttons',     label: 'Session utility buttons',  desc: 'Log, Copy CLI, Respawn',                      defaultVal: false },
@@ -2588,6 +2589,10 @@
     box.querySelectorAll('input[data-pref]').forEach((cb) => {
       cb.addEventListener('change', () => setUIPref(cb.dataset.pref, cb.checked));
     });
+  }
+
+  function confirmDestructive(msg) {
+    return !state.uiPrefs.confirmDestructive || confirm(msg);
   }
 
   function closePopovers() {
@@ -3159,7 +3164,7 @@
   $('btnRestart').addEventListener('click', async () => {
     const id = selectedId();
     if (!id) return;
-    if (!confirm(`Respawn active pane in ${id}? This terminates the running process.`)) return;
+    if (!confirmDestructive(`Respawn active pane in ${id}? This terminates the running process.`)) return;
     try {
       await api(`/api/sessions/${encodeURIComponent(id)}/restart`, { method: 'POST' });
       showToast(`Respawned pane in ${id}`);
@@ -3172,7 +3177,7 @@
     if (!id) return;
     const s = state.sessions.find((x) => x.id === id);
     const hostNote = (s && s.host && s.host !== 'local') ? ` on host ${s.host}` : '';
-    if (!confirm(`Kill tmux session "${id}"${hostNote}?`)) return;
+    if (!confirmDestructive(`Kill tmux session "${id}"${hostNote}?`)) return;
     try {
       await api(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
       if (targetPane.sessionId === id) {
