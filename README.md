@@ -23,7 +23,7 @@ Requirements: `tmux` (3.x recommended) and `ssh` (optional, for remote hosts).
 ```bash
 make service-install   # builds ~/.local/bin/ntmux and enables systemd --user ntmux.service
 make linger            # optional: keep running after logout / start at boot
-ntmux config init      # writes ~/.config/ntmux/config.toml & tmux.conf
+ntmux config init      # writes ~/.config/ntmux/config.toml (mode 0600)
 ```
 
 **Or via `go install`:**
@@ -57,13 +57,13 @@ Every view has a real URL, so refresh, bookmarks, Ctrl+click new tabs, and Back/
 
 ## Why `ntmux` + Normal `tmux`
 
-- **100% native `tmux`:** defaults to tmux's `default` socket — every `tmux new -s foo` immediately appears in `ntmux`, and every session/window/pane created in `ntmux` immediately appears in `tmux ls`. (Pass `-L <socket>` for an isolated socket.)
-- **Multi-machine over SSH (zero remote install):** add remote hosts to `~/.config/ntmux/config.toml` and `ntmux` federates them over SSH ControlMaster so `name@host` sessions appear natively beside local ones with direct `ssh -t host tmux attach` WebSockets (no nested tmux).
-- **Lean by default, customizable per device:** starts as a clean, full-height terminal with occasional actions tucked into `⋯` and `⚙` (saved in `localStorage`, with server-wide defaults in `config.toml`).
+- **100% native `tmux`:** defaults to tmux's `default` socket and loads your own `~/.tmux.conf` untouched (the bundled `tmux.conf` preset is opt-in via `tmux_conf` in `config.toml`). Every `tmux new -s foo` immediately appears in `ntmux`, and every session/window/pane created in `ntmux` immediately appears in `tmux ls`. (Pass `-L <socket>` for an isolated socket.)
+- **Multi-machine over SSH (zero remote install):** add remote hosts to `~/.config/ntmux/config.toml` and `ntmux` federates them over SSH ControlMaster so `name@host` sessions appear natively beside local ones with direct `ssh -t host tmux attach` WebSockets (no nested tmux). Transient SSH outages show an unreachable-host warning without disconnecting live terminals.
+- **Lean by default, customizable per device:** starts as a clean, full-height terminal with occasional actions tucked into `⋯` and `⚙` (saved per device in `localStorage`, with server-wide `[ui]` defaults in `config.toml`).
 - **Offline, self-contained binary:** xterm.js, KaTeX, and marked are embedded into the binary (`make vendor-web`) with gzip + content-hashed immutable caching and lazy loading for preview libraries.
-- **Workspace Preview & Compilers (`Alt+Shift+M`):** live-reloading preview drawer for `.pdf`, `.md` (with KaTeX math), images, and compiled formats (`.tex`, `.typ`, `.dot`, or any custom `[compilers.<ext>]` in `config.toml`).
-- **Pinned Dirs, Projects & Tags:** keep favorite directories in the sidebar even when no tmux session is open, and organize sessions with persistent projects, tags, notes, and Command Palette (`Alt+Shift+K`).
-- **Local-terminal feel:** plain `Alt+<key>` passes untouched to tmux/shell/agents (`ntmux` chrome uses `Alt+Shift+K/M/S/C`), WebGL `xterm.js` with 5ms PTY coalescing, OSC 52 copy/paste, drag-and-drop image upload, font zoom (`Ctrl+=/-`), and Chrome PWA support.
+- **Workspace Preview & Compilers (`Alt+Shift+M`):** live-reloading preview drawer for `.pdf`, `.md` (sanitized Markdown + KaTeX math), images, and compiled formats (`.tex`, `.typ`, `.dot`, or any custom `[compilers.<ext>]` in `config.toml`).
+- **Pinned Dirs, Projects & Tags:** **Pinned Dirs** stay in the sidebar (`meta.json`) as persistent folder bookmarks even when 0 tmux sessions are running; live session **Projects** (1 group per session, drag-and-drop between Project groups) and **Tags** (filter chips) live directly in tmux user options (`@ntmux_*`).
+- **Local-terminal & native-browser feel:** real `<a href="/s/...">` session links (Ctrl/middle-click opens a new tab), Back/Forward navigation, plain `Alt+<key>` passthrough (`ntmux` chrome uses `Alt+Shift+K/M/S/C`), WebGL `xterm.js` with 5ms PTY coalescing, OSC 52 copy/paste, drag-and-drop image upload, font zoom (`Ctrl+=/-`), and Chrome PWA support.
 
 ---
 
@@ -74,7 +74,10 @@ Everything works with zero config. Run `ntmux config init` to generate a comment
 ```toml
 socket = "default"
 listen = "127.0.0.1:7682"
-# token = "..."  # generate with `ntmux token`
+# token = "..."            # generate with `ntmux token` (or pass --token-file)
+# strict_hosts = false     # set true to allow only hosts listed under [hosts]
+# allowed_hosts = []       # extra Host headers allowed when running without a token
+# tmux_conf = ""           # optional: path to a custom tmux.conf (default uses ~/.tmux.conf)
 
 # Server-wide Web UI defaults (individual browsers can still override via ⚙)
 [ui]
