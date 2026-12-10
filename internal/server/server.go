@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/queelius/ntmux/internal/config"
@@ -1090,8 +1091,24 @@ func (s *Server) handleServeImageFile(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "file path outside allowed directories ($HOME, /tmp)")
 		return
 	}
-	fi, err := os.Stat(resolved)
-	if err != nil || fi.IsDir() {
+	// The extension that decides whether a file may be read is the one on the real file, so a
+	// link named notes.txt cannot stand in for a private key or a shell history.
+	ext = strings.ToLower(filepath.Ext(resolved))
+	if !s.isAllowedPreviewExt(ext) {
+		writeJSONError(w, http.StatusForbidden, "unsupported preview file extension")
+		return
+	}
+	// Open once and serve from that handle: the path was checked above, and re-opening it by
+	// name would let a swapped symlink change what is sent. O_NOFOLLOW refuses a final
+	// component that became a link in the meantime; O_NONBLOCK keeps a FIFO from hanging us.
+	f, err := os.OpenFile(resolved, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "file not found")
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
 		writeJSONError(w, http.StatusNotFound, "file not found")
 		return
 	}
@@ -1104,7 +1121,7 @@ func (s *Server) handleServeImageFile(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/pdf")
 		w.Header().Set("Content-Disposition", "inline")
 	}
-	http.ServeFile(w, r, resolved)
+	http.ServeContent(w, r, filepath.Base(resolved), fi.ModTime(), f)
 }
 
 func isWithinAllowedRoots(resolvedPath string) bool {
