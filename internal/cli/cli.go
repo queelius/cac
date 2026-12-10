@@ -123,7 +123,8 @@ func (a *App) cmdServe(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(a.Err)
 	listen := fs.String("listen", a.Cfg.Listen, "address to bind (e.g. 127.0.0.1:7682 or 0.0.0.0:7682)")
-	token := fs.String("token", a.Cfg.Token, "bearer token for API & Web UI auth (required on non-loopback)")
+	token := fs.String("token", a.Cfg.Token, "bearer token for API & Web UI auth (required on non-loopback); visible in `ps`, prefer --token-file")
+	tokenFile := fs.String("token-file", "", "read the bearer token from this file (first line; keep it mode 0600)")
 	tlsCert := fs.String("tls-cert", a.Cfg.TLSCert, "path to TLS certificate PEM (enables HTTPS)")
 	tlsKey := fs.String("tls-key", a.Cfg.TLSKey, "path to TLS private key PEM (enables HTTPS)")
 	trustProxy := fs.Bool("trust-proxy", a.Cfg.TrustProxy, "trust X-Forwarded-For / X-Forwarded-Proto from reverse proxy")
@@ -133,7 +134,31 @@ func (a *App) cmdServe(ctx context.Context, args []string) int {
 	}
 
 	a.Cfg.Listen = *listen
+	if *token != a.Cfg.Token || *tokenFile != "" {
+		// The token in use does not come from the config file, so its warning does not apply.
+		a.Cfg.TokenWarning = ""
+	}
 	a.Cfg.Token = *token
+	if *tokenFile != "" {
+		tok, warn, err := config.ReadTokenFile(*tokenFile)
+		if err != nil {
+			fmt.Fprintf(a.Err, "ntmux serve: --token-file: %v\n", err)
+			return 2
+		}
+		a.Cfg.Token = tok
+		if warn != "" {
+			fmt.Fprintf(a.Err, "ntmux serve: WARNING: %s\n", warn)
+		}
+	}
+	if a.Cfg.TokenWarning != "" {
+		fmt.Fprintf(a.Err, "ntmux serve: WARNING: %s\n", a.Cfg.TokenWarning)
+	}
+	if n := len(a.Cfg.Token); n > 0 && n < 16 {
+		fmt.Fprintf(a.Err, "ntmux serve: WARNING: the token is only %d characters long; generate a strong one with `ntmux token`.\n", n)
+	}
+	// The token has been read. Drop it from our environment so that the shells and programs
+	// started under tmux, and every attach child, do not inherit it.
+	_ = os.Unsetenv("NTMUX_TOKEN")
 	a.Cfg.TLSCert = *tlsCert
 	a.Cfg.TLSKey = *tlsKey
 	a.Cfg.TrustProxy = *trustProxy
@@ -224,12 +249,13 @@ func (a *App) cmdConfig(args []string) int {
 		return 0
 	case "init":
 		cfgPath := activeCfgPath
-		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
 			fmt.Fprintf(a.Err, "ntmux config init: %v\n", err)
 			return 1
 		}
 		if _, err := os.Stat(cfgPath); errors.Is(err, os.ErrNotExist) {
-			if err := os.WriteFile(cfgPath, []byte(config.SampleTOML()), 0o644); err != nil {
+			// 0600: this file is where the auth token goes.
+			if err := os.WriteFile(cfgPath, []byte(config.SampleTOML()), 0o600); err != nil {
 				fmt.Fprintf(a.Err, "ntmux config init: %v\n", err)
 				return 1
 			}
@@ -274,7 +300,7 @@ Usage:
   ntmux [-v] [-L <socket>] [--config <path>] <command> [args...]
 
 Commands:
-  serve [--listen 127.0.0.1:7682] [--token <secret>] [--tls-cert <crt> --tls-key <key>] [--trust-proxy]
+  serve [--listen 127.0.0.1:7682] [--token <secret> | --token-file <path>] [--tls-cert <crt> --tls-key <key>] [--trust-proxy]
                          Start Web UI, WebSocket PTY bridge, and /llms.txt HTTP API
   token                  Generate a cryptographically random 256-bit auth token
   config [path|init|tmux]

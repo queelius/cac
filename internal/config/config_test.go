@@ -121,3 +121,46 @@ cmd = ["cc", "-Wall", "-fsyntax-only", "{file}"]
 		t.Fatalf("expected custom c compiler, got ok=%v %+v", ok, cComp)
 	}
 }
+
+func TestTokenFileAndPermissionWarnings(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("NTMUX_TOKEN", "")
+
+	tokPath := filepath.Join(dir, "token")
+	if err := os.WriteFile(tokPath, []byte("\n  s3cr3t-token-value-0123456789  \nignored\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tok, warn, err := ReadTokenFile(tokPath)
+	if err != nil || tok != "s3cr3t-token-value-0123456789" || warn != "" {
+		t.Fatalf("ReadTokenFile = %q, %q, %v", tok, warn, err)
+	}
+	if err := os.Chmod(tokPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, warn, _ := ReadTokenFile(tokPath); warn == "" {
+		t.Fatal("expected a warning for a world-readable token file")
+	}
+	empty := filepath.Join(dir, "empty")
+	_ = os.WriteFile(empty, []byte("\n\n"), 0o600)
+	if _, _, err := ReadTokenFile(empty); err == nil {
+		t.Fatal("expected an error for an empty token file")
+	}
+
+	cfgPath := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(cfgPath, []byte("token = \"abc\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TokenWarning == "" {
+		t.Fatal("expected a warning for a token in a world-readable config file")
+	}
+	if err := os.Chmod(cfgPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, _ = Load(cfgPath); cfg.TokenWarning != "" {
+		t.Fatalf("unexpected warning for a 0600 config: %s", cfg.TokenWarning)
+	}
+}

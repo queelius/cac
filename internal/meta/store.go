@@ -98,7 +98,8 @@ func (s *Store) reloadLocked() error {
 }
 
 func (s *Store) saveLocked() error {
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
+	// Notes, tags and pinned folders describe what the user is working on: keep them private.
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
 		return err
 	}
 	pinned := s.PinnedDirs
