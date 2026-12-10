@@ -704,6 +704,12 @@
 <script>
 (() => {
   const ASSET_BASE = '/static/__NTMUX_ASSET_V__/';
+  // Inline images open full size in a new tab. One delegated listener replaces the inline
+  // click-handler attributes, which the Content-Security-Policy does not allow.
+  document.addEventListener('click', (e) => {
+    const img = e.target && e.target.closest ? e.target.closest('img.cac-inline-img') : null;
+    if (img && img.src) window.open(img.src, '_blank', 'noopener');
+  });
   // KaTeX + marked are only needed by the preview drawer, so load them on first use.
   let previewLibsPromise = null;
   function loadPreviewLibs() {
@@ -1755,7 +1761,7 @@
 
     body.classList.remove('pdf-mode');
     if (['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg'].includes(ext)) {
-      body.innerHTML = `<div style="text-align:center;"><img class="cac-inline-img" style="margin:0 auto;" src="${escHTML(fileURL)}" onclick="window.open(this.src,'_blank')" /></div>`;
+      body.innerHTML = `<div style="text-align:center;"><img class="cac-inline-img" style="margin:0 auto;" src="${escHTML(fileURL)}" /></div>`;
       return;
     }
 
@@ -1806,7 +1812,7 @@
           if (outExt === '.pdf') {
             content = `<iframe class="reader-pdf-frame" style="flex:1;min-height:0;" src="${escHTML(outURL)}#view=FitH"></iframe>`;
           } else if (['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg'].includes(outExt)) {
-            content = `<div style="flex:1;min-height:0;overflow:auto;padding:12px;text-align:center;"><img class="cac-inline-img" style="margin:0 auto;" src="${escHTML(outURL)}" onclick="window.open(this.src,'_blank')" /></div>`;
+            content = `<div style="flex:1;min-height:0;overflow:auto;padding:12px;text-align:center;"><img class="cac-inline-img" style="margin:0 auto;" src="${escHTML(outURL)}" /></div>`;
           } else {
             const oRes = await fetch(outURL, { credentials: 'same-origin' });
             const oTxt = oRes.ok ? await oRes.text() : '';

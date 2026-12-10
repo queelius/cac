@@ -168,7 +168,7 @@
     // :ntmux:img / :cac:img and :ntmux:note / :cac:note directives
     text = text.replace(/^:(?:ntmux|cac):img\s+(\/\S+)$/gm, (_, p) =>
       stashHTML(
-        `<img class="cac-inline-img" src="/api/file?path=${encodeURIComponent(p)}${tokenQuery}" alt="${escHTML(p)}" title="${escHTML(p)}" onclick="window.open(this.src,'_blank')" />`,
+        `<img class="cac-inline-img" src="/api/file?path=${encodeURIComponent(p)}${tokenQuery}" alt="${escHTML(p)}" title="${escHTML(p)}" />`,
         true
       )
     );
@@ -216,7 +216,7 @@
     if (imgPaths.length > 0) {
       html += `<hr style="border-color:var(--border);margin:16px 0;" /><div style="font-size:11px;color:var(--muted);margin-bottom:6px;">Detected images in output:</div>`;
       html += imgPaths.map((p) =>
-        `<div style="margin-bottom:10px;"><div style="font-family:var(--mono);font-size:11px;color:var(--muted);">${escHTML(p)}</div><img class="cac-inline-img" src="/api/file?path=${encodeURIComponent(p)}${tokenQuery}" onclick="window.open(this.src,'_blank')" /></div>`
+        `<div style="margin-bottom:10px;"><div style="font-family:var(--mono);font-size:11px;color:var(--muted);">${escHTML(p)}</div><img class="cac-inline-img" src="/api/file?path=${encodeURIComponent(p)}${tokenQuery}" /></div>`
       ).join('');
     }
 
