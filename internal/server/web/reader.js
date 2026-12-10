@@ -15,6 +15,42 @@
     }[c]));
   }
 
+  // Pane output and workspace files are untrusted text, and marked passes raw HTML through by
+  // design. Neutralize it at the token level before rendering: raw HTML is shown as literal text,
+  // links may only use http(s)/mailto or point at an anchor, and images may only load through
+  // this server's own /api/file route.
+  function urlScheme(href) {
+    // Browsers ignore tabs, newlines and leading control characters when they resolve a scheme.
+    const compact = String(href || '').replace(/[\u0000-\u0020\u007f-\u009f]/g, '');
+    const m = /^([a-z][a-z0-9+.-]*):/i.exec(compact);
+    return m ? m[1].toLowerCase() : '';
+  }
+
+  function isSafeLink(href) {
+    const scheme = urlScheme(href);
+    if (scheme) return scheme === 'http' || scheme === 'https' || scheme === 'mailto';
+    return String(href || '').trim().startsWith('#');
+  }
+
+  function isLocalFileImage(href) {
+    return /^\/api\/file\?path=[^\s"'<>]+$/.test(String(href || ''));
+  }
+
+  function neutralizeToken(token) {
+    if (!token || typeof token !== 'object') return;
+    if (token.type === 'html') {
+      token.text = escHTML(token.text != null ? token.text : token.raw);
+    } else if (token.type === 'link') {
+      if (!isSafeLink(token.href)) token.href = '#';
+    } else if (token.type === 'image') {
+      if (!isLocalFileImage(token.href)) {
+        token.type = 'text';
+        token.text = escHTML(token.raw);
+        delete token.tokens;
+      }
+    }
+  }
+
   function isEllipsisOnly(expr) {
     const t = expr.trim();
     return t === '' || /^[.…\s]+$/.test(t);
@@ -206,7 +242,7 @@
 
     // Step 4: Parse Markdown.
     let html = (marked && typeof marked.parse === 'function')
-      ? marked.parse(text, { gfm: true, breaks: true })
+      ? marked.parse(text, { gfm: true, breaks: true, walkTokens: neutralizeToken })
       : `<pre>${escHTML(text)}</pre>`;
 
     // Step 5: Restore rendered KaTeX & :cac: HTML tokens cleanly.
@@ -223,5 +259,5 @@
     return html;
   }
 
-  return { renderReaderHTML, normalizeMathExpr, isEllipsisOnly };
+  return { renderReaderHTML, normalizeMathExpr, isEllipsisOnly, isSafeLink, isLocalFileImage };
 });

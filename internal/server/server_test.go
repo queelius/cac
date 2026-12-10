@@ -535,6 +535,83 @@ console.log('reader.js math tests passed:', rendered.length, 'expressions');
 	}
 }
 
+// Pane output and workspace Markdown reach the reader as untrusted text. The rendered HTML is
+// assigned to innerHTML, so raw HTML and script-capable URLs must not survive rendering.
+func TestReaderJSNeutralizesUntrustedHTML(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+
+	script := `
+const assert = require('assert');
+globalThis.window = globalThis;
+const lib = require('./web/vendor/marked.min.js');
+const marked = lib.marked || lib;
+const { renderReaderHTML, isSafeLink } = require('./web/reader.js');
+
+const input = [
+  'Build notes',
+  '<img src=x onerror="fetch(1)">',
+  '',
+  '<script>alert(1)</script>',
+  '',
+  'inline <b onmouseover=alert(1)>bold</b> and <iframe src="javascript:alert(1)"></iframe>',
+  '',
+  '[click](javascript:alert(1)) [tab](java\tscript:alert(1)) [data](data:text/html,<script>1</script>) [ok](https://example.org/a?b=1)',
+  '',
+  '[ref]: javascript:alert(1)',
+  '[by reference][ref]',
+  '',
+  '![beacon](https://attacker.example/t.png) ![local](/api/file?path=%2Ftmp%2Fplot.png) ![api](/api/sessions?host=x)',
+  '',
+  '| a | b |',
+  '|---|---|',
+  '| <svg onload=alert(1)> | [x](vbscript:msgbox) |',
+  '',
+  ':ntmux:img /tmp/a b.png',
+  ':ntmux:img /tmp/plot.png',
+  ':ntmux:note <i>hello</i>',
+  '',
+  'Math stays: $a_1 + b_2$',
+].join('\n');
+
+const html = renderReaderHTML(input, { marked, katex: null });
+
+// Parse what a browser would build: no tag other than the ones the reader itself emits may appear.
+const tags = [...html.matchAll(/<\s*([a-zA-Z][a-zA-Z0-9]*)/g)].map((m) => m[1].toLowerCase());
+const allowed = new Set(['p', 'br', 'a', 'img', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'div', 'code', 'pre', 'hr', 'em', 'strong']);
+for (const tag of tags) assert(allowed.has(tag), 'unexpected live tag <' + tag + '> in: ' + html);
+
+// No attacker-written event handler: the only on* attribute is the reader's own image click handler.
+const handlers = [...html.matchAll(/<[^>]*\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi)].map((m) => m[1]);
+for (const h of handlers) assert.strictEqual(h, '"window.open(this.src,\'_blank\')"', 'unexpected handler ' + h);
+
+// Links: only http(s)/mailto/anchors keep their target.
+const hrefs = [...html.matchAll(/<a [^>]*href="([^"]*)"/g)].map((m) => m[1]);
+assert(hrefs.includes('https://example.org/a?b=1'), 'safe link lost: ' + hrefs);
+for (const h of hrefs) assert(/^(https:\/\/example\.org|#)/.test(h), 'unsafe href survived: ' + h);
+assert(hrefs.filter((h) => h === '#').length >= 4, 'expected unsafe links to be blanked: ' + hrefs);
+
+// Images: only this server's /api/file route.
+const srcs = [...html.matchAll(/<img [^>]*src="([^"]*)"/g)].map((m) => m[1]);
+assert(srcs.length >= 2 && srcs.every((s) => s.startsWith('/api/file?path=')), 'unexpected image sources: ' + srcs);
+assert(!html.includes('src="https://attacker.example'), 'external image survived');
+
+// The text itself is still shown, escaped.
+assert(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'), 'script should be visible as text');
+assert(html.includes('&lt;i&gt;hello&lt;/i&gt;'), 'note directive must stay escaped');
+
+assert(isSafeLink('HTTPS://x') && isSafeLink('#top') && isSafeLink('mailto:a@b.c'));
+assert(!isSafeLink(' javascript:alert(1)') && !isSafeLink('JaVa\nScRiPt:alert(1)') && !isSafeLink('/api/sessions') && !isSafeLink('//evil.example'));
+console.log('reader.js sanitizing tests passed');
+`
+	cmd := exec.Command("node", "-e", script)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("reader.js sanitizing test failed: %v\n%s", err, string(out))
+	}
+}
+
 func TestPinnedDirsAPIAndMissingDetection(t *testing.T) {
 	ts, _ := setupTestServer(t, "")
 
