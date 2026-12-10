@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux
+
+      - name: Check Go formatting and vet
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+
+      - name: Check inline JS syntax
+        run: |
+          python3 - <<'EOF'
+          import html.parser, subprocess, tempfile
+          src = open('internal/server/web/index.html').read()
+          class P(html.parser.HTMLParser):
+              def __init__(s): super().__init__(); s.inside=False; s.scripts=[]; s.buf=[]
+              def handle_starttag(s,t,a):
+                  if t=='script' and not dict(a).get('src'): s.inside=True; s.buf=[]
+              def handle_endtag(s,t):
+                  if t=='script' and s.inside: s.inside=False; s.scripts.append(''.join(s.buf))
+              def handle_data(s,d):
+                  if s.inside: s.buf.append(d)
+          p = P(); p.feed(src)
+          for sc in p.scripts:
+              f = tempfile.NamedTemporaryFile('w', suffix='.js', delete=False)
+              f.write(sc); f.close()
+              r = subprocess.run(['node', '--check', f.name], capture_output=True, text=True)
+              assert r.returncode == 0, r.stderr
+          EOF
+
+      - name: Run tests with race detector
+        run: go test -v -race -cover ./...
+
+      - name: Build binary
+        run: go build -o ntmux ./cmd/ntmux

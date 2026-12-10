@@ -113,11 +113,22 @@ func (s *Store) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+	tmpFile, err := os.CreateTemp(filepath.Dir(s.path), ".meta-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := tmpFile.Name()
+	if _, err := tmpFile.Write(raw); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, s.path); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	if fi, err := os.Stat(s.path); err == nil {
@@ -413,6 +424,18 @@ func (s *Store) RepointDir(host, oldDir, newDir string) (PinnedDir, error) {
 	}
 	for i := range s.PinnedDirs {
 		if normHost(s.PinnedDirs[i].Host) == h && cleanDir(s.PinnedDirs[i].Dir) == oldKey {
+			// If the destination is already pinned on this host, merge tags and remove the duplicate.
+			for j := range s.PinnedDirs {
+				if j != i && normHost(s.PinnedDirs[j].Host) == h && cleanDir(s.PinnedDirs[j].Dir) == newKey {
+					s.PinnedDirs[j].Tags = NormalizeTags(append(s.PinnedDirs[j].Tags, s.PinnedDirs[i].Tags...))
+					res := s.PinnedDirs[j]
+					s.PinnedDirs = append(s.PinnedDirs[:i], s.PinnedDirs[i+1:]...)
+					if err := s.saveLocked(); err != nil {
+						return PinnedDir{}, err
+					}
+					return res, nil
+				}
+			}
 			oldBase := filepath.Base(oldKey)
 			s.PinnedDirs[i].Dir = newKey
 			if s.PinnedDirs[i].Label == "" || s.PinnedDirs[i].Label == oldBase {

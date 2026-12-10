@@ -154,7 +154,6 @@ func (r *ExecRunner) buildExec(ctx context.Context, host string, tmuxArgs ...str
 		"-o", "ConnectTimeout=5",
 	)
 	sshArgs = append(sshArgs, hc.SSHArgs...)
-	// "--" ends ssh's option parsing: whatever follows is the destination, never a flag.
 	sshArgs = append(sshArgs, "--", hc.SSHTarget, remoteCmd)
 	return exec.CommandContext(ctx, "ssh", sshArgs...)
 }

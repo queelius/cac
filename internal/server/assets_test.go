@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -234,5 +236,303 @@ func TestSPAViewRoutes(t *testing.T) {
 	res.Body.Close()
 	if res.StatusCode != http.StatusNotFound {
 		t.Fatalf("unknown route: expected 404, got %d", res.StatusCode)
+	}
+}
+
+func TestWebUIRegressions(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	// Exercises the real inline script from web/index.html in a minimal DOM harness:
+	// P1: dead /s/<id> link keeps URL and never attaches to a substitute session (plain / still picks default)
+	// P2: stale /api/files response from previous session is discarded
+	// P2: failed /send preserves composer draft and pending attachments
+	// P3: changing one UI toggle stores only overridden keys so untouched toggles still follow server defaults
+	script := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const html = fs.readFileSync('web/index.html', 'utf8');
+const matches = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+assert(matches.length > 0, 'inline script not found');
+const inlineJS = matches[matches.length - 1][1];
+
+function makeEl(id = '') {
+  const listeners = {};
+  const classes = new Set();
+  const el = {
+    id, value: '', textContent: '', innerHTML: '', style: {}, dataset: {},
+    checked: false, disabled: false, scrollTop: 0, scrollHeight: 0, clientHeight: 100,
+    classList: {
+      add: (c) => classes.add(c),
+      remove: (c) => classes.delete(c),
+      toggle: (c, force) => { if (force === undefined) { classes.has(c) ? classes.delete(c) : classes.add(c); } else if (force) classes.add(c); else classes.delete(c); },
+      contains: (c) => classes.has(c),
+    },
+    addEventListener: (ev, fn) => { (listeners[ev] ||= []).push(fn); },
+    dispatch: (ev, obj = {}) => Promise.all((listeners[ev] || []).map((fn) => fn(obj))),
+    querySelector: () => makeEl(),
+    querySelectorAll: () => [],
+    closest: () => null,
+    focus: () => {},
+    click: () => el.dispatch('click', { stopPropagation() {}, preventDefault() {} }),
+    getBoundingClientRect: () => ({ left: 0, width: 800, height: 600 }),
+  };
+  return el;
+}
+
+function boot({ pathname, search = '', storageInit = {}, fetchImpl }) {
+  const els = {};
+  const getEl = (id) => (els[id] ||= makeEl(id));
+  const store = new Map(Object.entries(storageInit));
+  const wsURLs = [];
+  const historyCalls = [];
+  const loc = { protocol: 'http:', host: '127.0.0.1:7682', pathname, search };
+  const doc = {
+    getElementById: getEl,
+    querySelector: () => makeEl(),
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+    body: makeEl('body'),
+    documentElement: { style: { setProperty: () => {} } },
+    head: { appendChild: () => {} },
+    hidden: false,
+    title: '',
+  };
+  function FakeWS(url) {
+    wsURLs.push(url);
+    this.readyState = 1;
+    this.close = () => { this.readyState = 3; };
+    this.send = () => {};
+  }
+  FakeWS.OPEN = 1;
+  function FakeES() { this.addEventListener = () => {}; this.close = () => {}; }
+  const ctx = {
+    console, setTimeout, clearTimeout, setInterval: () => 1, clearInterval: () => {},
+    URLSearchParams, JSON, Math, Date, Object, Array, Set, Map, Promise, Number, String, Boolean, Error,
+    encodeURIComponent, decodeURIComponent, parseInt, parseFloat,
+    document: doc,
+    location: loc,
+    localStorage: {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: (k) => store.delete(k),
+    },
+    history: {
+      pushState: (_, __, u) => { const [p, q] = u.split('?'); loc.pathname = p; loc.search = q ? '?' + q : ''; historyCalls.push(u); },
+      replaceState: (_, __, u) => { const [p, q] = u.split('?'); loc.pathname = p; loc.search = q ? '?' + q : ''; historyCalls.push(u); },
+    },
+    WebSocket: FakeWS,
+    EventSource: FakeES,
+    fetch: fetchImpl,
+    confirm: () => true,
+    prompt: () => '',
+    navigator: { clipboard: { writeText: async () => {} } },
+    ResizeObserver: class { observe() {} },
+    window: null,
+  };
+  ctx.window = ctx;
+  ctx.addEventListener = () => {};
+  // Expose internal helpers at the end of the IIFE for direct verification.
+  const instrumented = inlineJS.replace('init();\n})();', 'window.__test = { state, setUIPref, loadPreviewFileList, selectSessionInPane, applySnapshot }; init();\n})();');
+  vm.runInNewContext(instrumented, ctx);
+  return { ctx, els, store, wsURLs, loc, historyCalls };
+}
+
+const jsonRes = (obj, status = 200) => Promise.resolve({ ok: status >= 200 && status < 300, status, json: async () => obj, text: async () => JSON.stringify(obj) });
+
+(async () => {
+  // 1. P1: Dead /s/ghost must NOT attach to 'alive' and must keep /s/ghost; plain / DOES attach to 'alive'.
+  const baseFetch = (url) => {
+    if (url === '/api/health') return jsonRes({ ok: true, auth_required: false, socket: 'default' });
+    if (url === '/api/presets') return jsonRes({ presets: { shell: {} }, hosts: ['local'], ui: { composer: false, dashboard: false } });
+    if (url === '/api/themes') return jsonRes({ themes: [{ id: 'gruvbox-dark', name: 'Gruvbox Dark', ui: {} }] });
+    if (url === '/api/pinned-dirs') return jsonRes({ pinned_dirs: [] });
+    if (url === '/api/sessions') return jsonRes({ sessions: [{ id: 'alive', name: 'alive', host: 'local', status: 'idle', cwd: '/tmp/a' }], host_errors: [] });
+    return jsonRes({ ok: true });
+  };
+
+  const dead = boot({ pathname: '/s/ghost', fetchImpl: baseFetch });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.strictEqual(dead.wsURLs.length, 0, 'dead /s/ghost must never open WS to substitute session');
+  assert.strictEqual(dead.loc.pathname, '/s/ghost', 'dead /s/ghost URL must be preserved');
+  assert(dead.els.emptyTitle.textContent.includes('ghost'), 'should indicate ghost is unavailable');
+
+  // When 'ghost' later appears in a snapshot, it recovers automatically.
+  dead.ctx.__test.applySnapshot({ sessions: [
+    { id: 'alive', name: 'alive', host: 'local', status: 'idle', cwd: '/tmp/a' },
+    { id: 'ghost', name: 'ghost', host: 'local', status: 'idle', cwd: '/tmp/g' },
+  ], host_errors: [] });
+  assert.strictEqual(dead.ctx.__test.state.panes[0].sessionId, 'ghost', 'should attach once ghost appears');
+
+  // Plain / still picks the default session.
+  const root = boot({ pathname: '/', fetchImpl: baseFetch });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.strictEqual(root.ctx.__test.state.panes[0].sessionId, 'alive', 'plain / should auto-select default session');
+
+  // 2. P2: Late /api/files response for session A must not overwrite session B's preview selection.
+  let resolveA, resolveB;
+  const raceFetch = (url) => {
+    if (url.startsWith('/api/files?dir=%2Ftmp%2Fa')) return new Promise((r) => { resolveA = () => r(jsonRes({ files: [{ path: '/tmp/a/old.md', rel: 'old.md', ext: '.md', mtime: 1 }] })); });
+    if (url.startsWith('/api/files?dir=%2Ftmp%2Fb')) return new Promise((r) => { resolveB = () => r(jsonRes({ files: [{ path: '/tmp/b/cur.md', rel: 'cur.md', ext: '.md', mtime: 2 }] })); });
+    if (url === '/api/sessions') return jsonRes({ sessions: [
+      { id: 'sessA', name: 'sessA', host: 'local', status: 'idle', cwd: '/tmp/a' },
+      { id: 'sessB', name: 'sessB', host: 'local', status: 'idle', cwd: '/tmp/b' },
+    ], host_errors: [] });
+    return baseFetch(url);
+  };
+  const race = boot({ pathname: '/s/sessA', fetchImpl: raceFetch });
+  await new Promise((r) => setTimeout(r, 80));
+  const pA = race.ctx.__test.loadPreviewFileList(false);
+  race.ctx.__test.selectSessionInPane(0, 'sessB');
+  const pB = race.ctx.__test.loadPreviewFileList(false);
+  resolveB();
+  await pB;
+  resolveA();
+  await pA;
+  assert.strictEqual(race.ctx.__test.state.previewPath, '/tmp/b/cur.md', 'stale session A files overwrote session B');
+
+  // 3. P2: Failed /send must preserve composer draft and pending images.
+  const failSendFetch = (url, opts) => {
+    if (url.endsWith('/send')) return jsonRes({ error: 'network down' }, 502);
+    return baseFetch(url, opts);
+  };
+  const draft = boot({ pathname: '/', fetchImpl: failSendFetch });
+  await new Promise((r) => setTimeout(r, 80));
+  draft.els.promptInput.value = 'keep my draft';
+  draft.ctx.__test.state.pendingImages = [{ path: '/tmp/img.png', url: '/api/file?path=/tmp/img.png' }];
+  await draft.els.promptForm.dispatch('submit', { preventDefault() {}, target: draft.els.promptForm });
+  assert.strictEqual(draft.els.promptInput.value, 'keep my draft', 'failed send cleared draft text');
+  assert.strictEqual(draft.ctx.__test.state.pendingImages.length, 1, 'failed send cleared attachments');
+
+  // 4. P3: Toggling dashboard stores ONLY {dashboard: true}; reloading with server composer=true follows server.
+  const prefs1 = boot({ pathname: '/', fetchImpl: baseFetch });
+  await new Promise((r) => setTimeout(r, 80));
+  prefs1.ctx.__test.setUIPref('dashboard', true);
+  const stored = JSON.parse(prefs1.store.get('ntmux_ui_prefs'));
+  assert.deepStrictEqual(stored, { dashboard: true }, 'localStorage should store only overridden key');
+
+  const prefs2 = boot({
+    pathname: '/',
+    storageInit: { ntmux_ui_prefs: prefs1.store.get('ntmux_ui_prefs') },
+    fetchImpl: (url) => {
+      if (url === '/api/presets') return jsonRes({ presets: { shell: {} }, hosts: ['local'], ui: { composer: true, dashboard: false } });
+      return baseFetch(url);
+    },
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.strictEqual(prefs2.ctx.__test.state.uiPrefs.dashboard, true, 'explicit dashboard override should persist');
+  assert.strictEqual(prefs2.ctx.__test.state.uiPrefs.composer, true, 'untouched composer should follow updated server default');
+
+  console.log('ALL_UI_REGRESSIONS_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+`
+	cmd := exec.Command("node", "-e", script)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("UI regression tests failed: %v\n%s", err, string(out))
+	}
+	if !strings.Contains(string(out), "ALL_UI_REGRESSIONS_OK") {
+		t.Fatalf("unexpected node output: %s", string(out))
+	}
+}
+
+func TestReaderJSSecurityAndEdgeCases(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	script := `
+const assert = require('assert');
+const { marked } = require('./web/vendor/marked.min.js');
+const { renderReaderHTML } = require('./web/reader.js');
+
+// 1. Raw HTML & script/event-handler XSS must be escaped.
+const xss = renderReaderHTML('<img src=x onerror="alert(1)"><script>alert(2)</script>\n\n[click](javascript:alert(3))', { marked });
+assert(!xss.includes('<script>'), 'script tag was not escaped: ' + xss);
+assert(!xss.includes('onerror="alert'), 'onerror handler was not escaped: ' + xss);
+assert(!xss.includes('javascript:'), 'javascript: URL was not blocked: ' + xss);
+assert(xss.includes('&lt;script&gt;'), 'expected escaped script tag');
+
+// 2. Literal @@CACHTML0@@ text must not crash or corrupt output.
+const lit = renderReaderHTML('Literal token @@CACHTML0@@ in text', { marked });
+assert(lit.includes('@@CACHTML0@@'), 'literal placeholder should survive intact');
+
+// 3. CommonMark longer closing fence keeps math raw inside code block.
+const fenced = renderReaderHTML('\x60\x60\x60\n$x^2$\n\x60\x60\x60\x60', { marked, katex: { renderToString: () => 'SHOULD_NOT_RENDER' } });
+assert(!fenced.includes('SHOULD_NOT_RENDER'), 'math inside longer-closed fence was rendered: ' + fenced);
+assert(fenced.includes('$x^2$'), 'raw math should remain inside code block');
+console.log('READER_SECURITY_OK');
+`
+	out, err := exec.Command("node", "-e", script).CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "READER_SECURITY_OK") {
+		t.Fatalf("reader.js security test failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestFileSymlinkExtensionAndCSRFAndOriginScheme(t *testing.T) {
+	srv := newAssetTestServer(t)
+	srv.Cfg.Token = "test-secret"
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	dir := t.TempDir()
+	// Symlink with allowed .md name pointing to disallowed .html target must be rejected (403).
+	htmlTarget := filepath.Join(dir, "evil.html")
+	_ = os.WriteFile(htmlTarget, []byte("<script>alert(1)</script>"), 0o644)
+	mdLink := filepath.Join(dir, "innocent.md")
+	_ = os.Symlink(htmlTarget, mdLink)
+
+	req, _ := http.NewRequest("GET", ts.URL+"/api/file?path="+mdLink, nil)
+	req.Header.Set("Authorization", "Bearer test-secret")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusForbidden {
+		t.Fatalf("symlink to .html should return 403, got %d", res.StatusCode)
+	}
+
+	// Symlink with .png name pointing to .svg target must still carry the sandbox CSP.
+	svgTarget := filepath.Join(dir, "pic.svg")
+	_ = os.WriteFile(svgTarget, []byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`), 0o644)
+	pngLink := filepath.Join(dir, "alias.png")
+	_ = os.Symlink(svgTarget, pngLink)
+
+	req, _ = http.NewRequest("GET", ts.URL+"/api/file?path="+pngLink, nil)
+	req.Header.Set("Authorization", "Bearer test-secret")
+	res, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || !strings.Contains(res.Header.Get("Content-Security-Policy"), "sandbox") {
+		t.Fatalf("symlink to .svg must have sandbox CSP: status=%d csp=%q", res.StatusCode, res.Header.Get("Content-Security-Policy"))
+	}
+
+	// Cookie-authenticated POST from a mismatched Origin (or wrong scheme) must be rejected (403).
+	loginRes, err := http.Post(ts.URL+"/api/auth/login", "application/json", strings.NewReader(`{"token":"test-secret"}`))
+	if err != nil || loginRes.StatusCode != http.StatusOK {
+		t.Fatalf("login failed: %v %v", loginRes, err)
+	}
+	cookies := loginRes.Cookies()
+	loginRes.Body.Close()
+
+	// Scheme mismatch: https:// on an http:// server must be rejected.
+	wrongScheme := strings.Replace(ts.URL, "http://", "https://", 1)
+	postReq, _ := http.NewRequest("POST", ts.URL+"/api/pinned-dirs", strings.NewReader(`{"dir":"/tmp"}`))
+	postReq.Header.Set("Content-Type", "application/json")
+	postReq.Header.Set("Origin", wrongScheme)
+	for _, c := range cookies {
+		postReq.AddCookie(c)
+	}
+	postRes, err := http.DefaultClient.Do(postReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	postRes.Body.Close()
+	if postRes.StatusCode != http.StatusForbidden {
+		t.Fatalf("cookie POST with wrong scheme Origin should return 403, got %d", postRes.StatusCode)
 	}
 }
