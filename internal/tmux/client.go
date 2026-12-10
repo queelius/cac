@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,6 +22,34 @@ import (
 
 // Pure 7-bit printable ASCII field separator (tmux 3.4 escapes control chars like \x1f to \037).
 const fieldSep = "||~||"
+
+// listPaneFields is the number of fields in the list-panes format below.
+const listPaneFields = 27
+
+// textField returns a tmux format for a free-text variable with any occurrence of the field
+// separator replaced by a space. Pane titles are set by whatever runs in the pane (OSC 2), so
+// without this a program could print a title that overwrites the fields after it: status, note,
+// tags and the remote-control URL.
+func textField(name string) string {
+	return "#{s/[|][|]~[|][|]/ /:" + name + "}"
+}
+
+// SafeRemoteURL returns u only when it is an absolute http(s) URL with a host, else "". The value
+// ends up in a link's href, so javascript:, data: and friends must never get through.
+func SafeRemoteURL(u string) string {
+	u = strings.TrimSpace(u)
+	if u == "" || strings.ContainsAny(u, " \t\r\n\"'<>`") {
+		return ""
+	}
+	parsed, err := url.Parse(u)
+	if err != nil || parsed.Host == "" {
+		return ""
+	}
+	if parsed.Scheme != "https" && parsed.Scheme != "http" {
+		return ""
+	}
+	return u
+}
 
 // SessionRef identifies a tmux session on local or a remote SSH host.
 // Canonical string format: "<name>" for local, "<name>@<host>" for remote.
@@ -221,33 +250,33 @@ func (c *Client) ListSessions(ctx context.Context, host string, includeScreen bo
 	}
 
 	format := strings.Join([]string{
-		"#{session_name}",         // 0
-		"#{window_index}",         // 1
-		"#{window_name}",          // 2
-		"#{window_active}",        // 3
-		"#{pane_id}",              // 4
-		"#{pane_index}",           // 5
-		"#{pane_active}",          // 6
-		"#{pane_title}",           // 7
-		"#{pane_current_path}",    // 8
-		"#{pane_current_command}", // 9
-		"#{pane_dead}",            // 10
-		"#{pane_dead_status}",     // 11
-		"#{session_created}",      // 12
-		"#{session_activity}",     // 13
-		"#{session_attached}",     // 14
-		"#{@ntmux_agent}",         // 15
-		"#{@ntmux_status}",        // 16
-		"#{@ntmux_status_ts}",     // 17
-		"#{@ntmux_cmd}",           // 18
-		"#{@ntmux_note}",          // 19
-		"#{@ntmux_pinned}",        // 20
-		"#{@ntmux_project}",       // 21
-		"#{@ntmux_tags}",          // 22
-		"#{@ntmux_remote_url}",    // 23
-		"#{pane_width}",           // 24
-		"#{pane_height}",          // 25
-		"#{window_activity}",      // 26: updated on pane output even when detached (session_activity is not)
+		textField("session_name"),         // 0
+		"#{window_index}",                 // 1
+		textField("window_name"),          // 2
+		"#{window_active}",                // 3
+		"#{pane_id}",                      // 4
+		"#{pane_index}",                   // 5
+		"#{pane_active}",                  // 6
+		textField("pane_title"),           // 7
+		textField("pane_current_path"),    // 8
+		textField("pane_current_command"), // 9
+		"#{pane_dead}",                    // 10
+		"#{pane_dead_status}",             // 11
+		"#{session_created}",              // 12
+		"#{session_activity}",             // 13
+		"#{session_attached}",             // 14
+		textField("@ntmux_agent"),         // 15
+		textField("@ntmux_status"),        // 16
+		textField("@ntmux_status_ts"),     // 17
+		textField("@ntmux_cmd"),           // 18
+		textField("@ntmux_note"),          // 19
+		textField("@ntmux_pinned"),        // 20
+		textField("@ntmux_project"),       // 21
+		textField("@ntmux_tags"),          // 22
+		textField("@ntmux_remote_url"),    // 23
+		"#{pane_width}",                   // 24
+		"#{pane_height}",                  // 25
+		"#{window_activity}",              // 26: updated on pane output even when detached (session_activity is not)
 	}, fieldSep)
 
 	stdout, stderr, err := c.Runner.Run(ctx, host, nil, "list-panes", "-a", "-F", format)
@@ -280,7 +309,9 @@ func (c *Client) ListSessions(ctx context.Context, host string, includeScreen bo
 			continue
 		}
 		parts := strings.Split(line, fieldSep)
-		if len(parts) < 27 {
+		if len(parts) != listPaneFields {
+			// A value that still smuggled in a separator (or a newline) would shift every later
+			// field. Drop the row rather than trust attacker-positioned values.
 			continue
 		}
 
@@ -307,7 +338,7 @@ func (c *Client) ListSessions(ctx context.Context, host string, includeScreen bo
 		pinned := parts[20] == "1" || parts[20] == "true"
 		tmuxProject := strings.TrimSpace(parts[21])
 		tmuxTags := meta.ParseTagCSV(parts[22])
-		remoteURL := strings.TrimSpace(parts[23])
+		remoteURL := SafeRemoteURL(parts[23])
 		width, _ := strconv.Atoi(parts[24])
 		height, _ := strconv.Atoi(parts[25])
 		if winActivity, _ := strconv.ParseInt(parts[26], 10, 64); winActivity > activity {

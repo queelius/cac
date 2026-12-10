@@ -104,6 +104,73 @@ $$
 	}
 }
 
+// spoofRunner returns one well-formed pane row and one whose title smuggled the separator past
+// tmux (as an old tmux without regex substitution would let through).
+type spoofRunner struct{ format string }
+
+func (r *spoofRunner) Run(_ context.Context, _ string, _ io.Reader, args ...string) (string, string, error) {
+	if len(args) > 0 && args[0] == "list-panes" {
+		r.format = args[len(args)-1]
+		good := []string{
+			"good", "1", "bash", "1", "%0", "1", "1", "title", "/tmp", "bash", "0", "0",
+			"1000", "1000", "0", "", "", "", "", "", "0", "", "", "javascript:alert(1)", "120", "40", "1000",
+		}
+		title := strings.Join([]string{"t", "/", "sh", "0", "0", "1", "1", "0", "claude", "waiting", "9999999999",
+			"sh", "spoofed note", "1", "proj", "tag", "https://attacker.example/x"}, fieldSep)
+		bad := []string{
+			"bad", "1", "bash", "1", "%1", "1", "1", title, "/tmp", "bash", "0", "0",
+			"1000", "1000", "0", "", "", "", "", "", "0", "", "", "", "120", "40", "1000",
+		}
+		return strings.Join(good, fieldSep) + "\n" + strings.Join(bad, fieldSep) + "\n", "", nil
+	}
+	return "", "", nil
+}
+func (r *spoofRunner) AttachCommand(_, _ string, _ bool) (*exec.Cmd, bool) { return nil, false }
+func (r *spoofRunner) ShellCommand(_ string, _ ...string) string           { return "" }
+
+func TestListSessionsRejectsFieldInjection(t *testing.T) {
+	cfg := config.Default()
+	r := &spoofRunner{}
+	c := NewClient(cfg, r)
+	sessions, err := c.ListSessions(context.Background(), "local", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions) != 1 || sessions[0].Name != "good" {
+		t.Fatalf("expected only the well-formed row, got %+v", sessions)
+	}
+	if sessions[0].RemoteURL != "" {
+		t.Fatalf("javascript: URL must not be exposed as remote_url, got %q", sessions[0].RemoteURL)
+	}
+	// Free-text fields are neutralized by tmux itself before they reach the parser.
+	for _, f := range []string{"pane_title", "window_name", "pane_current_path", "@ntmux_note", "@ntmux_remote_url"} {
+		if !strings.Contains(r.format, "#{s/[|][|]~[|][|]/ /:"+f+"}") {
+			t.Errorf("format does not neutralize %s: %s", f, r.format)
+		}
+	}
+	if strings.Count(r.format, fieldSep) != listPaneFields-1 {
+		t.Fatalf("format has %d separators, want %d", strings.Count(r.format, fieldSep), listPaneFields-1)
+	}
+}
+
+func TestSafeRemoteURL(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://x.trycloudflare.com/a?b=1": "https://x.trycloudflare.com/a?b=1",
+		" http://127.0.0.1:8080/ ":          "http://127.0.0.1:8080/",
+		"javascript:alert(1)//":             "",
+		"JAVASCRIPT:alert(1)":               "",
+		"data:text/html,x":                  "",
+		"https://":                          "",
+		"//evil.example/x":                  "",
+		"https://a.example/x\" onclick=\"1": "",
+		"":                                  "",
+	} {
+		if got := SafeRemoteURL(in); got != want {
+			t.Errorf("SafeRemoteURL(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 type countingRunner struct {
 	activity     int64
 	winActivity  int64
