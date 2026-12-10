@@ -24,6 +24,13 @@ func (s *Server) handleWSAttach(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	ref := tmux.ParseRef(id)
 
+	if !s.attachSlots.acquire() {
+		w.Header().Set("Retry-After", "5")
+		writeJSONError(w, http.StatusServiceUnavailable, "too many open terminal attachments")
+		return
+	}
+	defer s.attachSlots.release()
+
 	// Verify session exists before upgrading so callers get a clear 404 on bad IDs.
 	// has-session is one cheap tmux call; GetSession would list and capture every pane.
 	if err := s.Client.HasSession(r.Context(), ref); err != nil {
@@ -44,6 +51,11 @@ func (s *Server) handleWSAttach(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+	conn.SetReadLimit(wsMaxMessage)
+	_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(wsPongWait))
+	})
 
 	cmd, _ := s.Client.Runner.AttachCommand(ref.Host, ref.Name, false)
 	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
@@ -84,6 +96,24 @@ func (s *Server) handleWSAttach(w http.ResponseWriter, r *http.Request) {
 	}
 
 	doneCh := make(chan struct{})
+
+	// Keepalive: a browser that is still there answers each ping, which pushes the read
+	// deadline forward. One that disappeared without closing lets the deadline pass, the read
+	// loop below ends, and the PTY and tmux client are released.
+	go func() {
+		t := time.NewTicker(wsPingEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-doneCh:
+				return
+			case <-t.C:
+				if writeWS(websocket.PingMessage, nil) != nil {
+					return
+				}
+			}
+		}
+	}()
 
 	// PTY -> WebSocket with micro-coalescing (up to 5ms / 32KB) so full-screen TUI repaints
 	// arrive in a single atomic WebSocket frame instead of blinking mid-clear.
@@ -182,9 +212,13 @@ func (s *Server) handleWSAttach(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return
 			}
+			_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
 			if msgType == websocket.TextMessage && len(data) > 0 && data[0] == '{' {
 				var ctrl wsControlMsg
 				if json.Unmarshal(data, &ctrl) == nil && ctrl.Type == "resize" && ctrl.Cols > 0 && ctrl.Rows > 0 {
+					if ctrl.Cols > maxPTYDim || ctrl.Rows > maxPTYDim {
+						continue
+					}
 					_ = pty.Setsize(ptmx, &pty.Winsize{Cols: ctrl.Cols, Rows: ctrl.Rows})
 					continue
 				}

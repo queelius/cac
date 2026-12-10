@@ -34,6 +34,10 @@ type Server struct {
 	limiter   *authLimiter
 	assets    *assetSet
 
+	attachSlots     slots         // open terminal attachments
+	waitSlots       slots         // running /wait long polls
+	bodyReadTimeout time.Duration // 0 = defaults; tests shorten it
+
 	refreshMu    sync.Mutex
 	snapMu       sync.RWMutex
 	snapAt       time.Time
@@ -136,6 +140,8 @@ func New(cfg *config.Config, client *tmux.Client) *Server {
 		cookieKey: key,
 		limiter:   newAuthLimiter(10, 5*time.Minute),
 	}
+	s.attachSlots = make(slots, maxAttaches)
+	s.waitSlots = make(slots, maxWaiters)
 	s.events = newEventHub(s.pollSnapshot, sseEventInterval)
 	s.routes()
 	return s
@@ -145,6 +151,8 @@ func New(cfg *config.Config, client *tmux.Client) *Server {
 // A filter added later in this list runs earlier on a request.
 func (s *Server) Handler() http.Handler {
 	var h http.Handler = s.mux
+	// Read deadline for request bodies (limits.go).
+	h = s.withBodyDeadline(h)
 	// Cross-site and DNS-rebinding guard (guard.go).
 	h = s.withRequestGuard(h)
 	return s.withSecurityHeaders(h)
@@ -607,6 +615,12 @@ type waitReq struct {
 }
 
 func (s *Server) handleWait(w http.ResponseWriter, r *http.Request) {
+	if !s.waitSlots.acquire() {
+		w.Header().Set("Retry-After", "5")
+		writeJSONError(w, http.StatusTooManyRequests, "too many concurrent /wait calls; retry shortly")
+		return
+	}
+	defer s.waitSlots.release()
 	ref := tmux.ParseRef(r.PathValue("id"))
 	var req waitReq
 	if r.Body != nil {
